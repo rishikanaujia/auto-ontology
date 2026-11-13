@@ -32,6 +32,10 @@ from sqlglot import expressions as exp
 from auto_ontology.catalog.sql_parse import parse_query_single
 from auto_ontology.dal.datasources import find_table_key_columns
 from auto_ontology.retrieval.text_to_sql.base import BaseAgent, record_thought
+from auto_ontology.retrieval.text_to_sql.fan_out import (
+    detect_fan_out,
+    sample_repeat_probe,
+)
 from auto_ontology.retrieval.text_to_sql.numeric_types import (
     float_casts_to_numeric,
     order_string_aggregates,
@@ -926,9 +930,33 @@ class SQLValidationAgent(BaseAgent):
                 "decision": "invalid_sql",
                 "path_state": path_state,
             }
+
+        fan_out_reason = detect_fan_out(
+            response.sql_code,
+            degenerate_dialect,
+            path_state.get("target_db"),
+            key_lookup=find_table_key_columns,
+            probe=(
+                sample_repeat_probe(connector, degenerate_dialect)
+                if connector is not None
+                else None
+            ),
+        )
+        if fan_out_reason:
+            self.logger.info("Join fan-out rejected: %s", fan_out_reason)
+            path_state["error"] = (
+                f"The generated SQL's joins multiply an aggregate: {fan_out_reason}"
+            )
+            # Deterministic and self-contained like the two branches above: the
+            # fix is a rewrite of this query, never a missing table or column.
+            path_state["error_known_fixable"] = True
+            return {
+                "decision": "invalid_sql",
+                "path_state": path_state,
+            }
         self.logger.info(
             "SQL passed static checks: parse, degenerate, vacuous-aggregation, "
-            "missing-aggregation"
+            "missing-aggregation, join fan-out"
         )
 
         sql_columns = validation_result.get("sql_columns") or []
