@@ -39,6 +39,7 @@ from auto_ontology.connectors.base import SQLDatabase
 
 from auto_ontology.retrieval.kumo.budget import RefusedForCapacity
 from auto_ontology.retrieval.kumo.prompts import build_pql_prompt
+from auto_ontology.retrieval.text_to_sql.chat_sql import execute_chat_sql
 from auto_ontology.utils.llm_invoke import invoke_text
 
 logger = logging.getLogger(__name__)
@@ -1195,7 +1196,13 @@ def _resolve_indices(
         else None
     )
     if entity_sql:
-        df = connector.execute(_qualify_from_clauses(entity_sql, table_names))
+        # Model-written: through the same read-only check, transaction and
+        # time cap as chat SQL, not straight to the connector.
+        df = execute_chat_sql(
+            connector,
+            _qualify_from_clauses(entity_sql, table_names),
+            kind="Kumo entity SQL",
+        )
         ids = df.iloc[:, 0].dropna().tolist() if not df.empty else []
         if available is not None:
             allowed = set(available)

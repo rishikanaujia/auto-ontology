@@ -177,3 +177,58 @@ def test_an_explicit_timeout_overrides_the_configured_one(
     execute_chat_sql(connector, "SELECT 1", timeout_s=7)
 
     assert connector.calls == [("SELECT 1", {"timeout_s": 7})]
+
+
+def test_unsafe_sql_never_reaches_the_connector(configured_timeout: list[int]) -> None:
+    """A writable CTE parses fine; it must be refused before execute is called."""
+    from auto_ontology.retrieval.text_to_sql.sql_safety import UnsafeSQLError
+
+    connector = _Recorder(supports_timeout=True)
+
+    with pytest.raises(UnsafeSQLError):
+        execute_chat_sql(
+            connector, "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"
+        )
+
+    assert connector.calls == []
+
+
+def test_the_connector_dialect_is_used_for_the_check(
+    configured_timeout: list[int],
+) -> None:
+    """Snowflake's SYSTEM$ functions only parse as functions in its dialect."""
+    from auto_ontology.retrieval.text_to_sql.sql_safety import UnsafeSQLError
+
+    connector = _Recorder(supports_timeout=True)
+    connector.dialect = "snowflake"
+
+    with pytest.raises(UnsafeSQLError, match="system"):
+        execute_chat_sql(connector, "SELECT SYSTEM$CANCEL_ALL_QUERIES(1)")
+
+
+def test_a_read_only_transaction_is_asked_for_where_supported(
+    configured_timeout: list[int],
+) -> None:
+    connector = _Recorder(supports_timeout=True)
+    connector.supports_read_only_transaction = True
+
+    execute_chat_sql(connector, "SELECT 1")
+
+    assert connector.calls == [
+        (
+            "SELECT 1",
+            {"timeout_s": DEFAULT_SQL_QUERY_TIMEOUT_SECONDS, "read_only": True},
+        )
+    ]
+
+
+def test_a_mock_connector_is_not_mistaken_for_read_only_capable(
+    configured_timeout: list[int],
+) -> None:
+    """A truthy stand-in attribute must not add an argument execute may reject."""
+    connector = _Recorder(supports_timeout=False)
+    connector.supports_read_only_transaction = SimpleNamespace()  # truthy, not True
+
+    execute_chat_sql(connector, "SELECT 1")
+
+    assert connector.calls == [("SELECT 1", {})]

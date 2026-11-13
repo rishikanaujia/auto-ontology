@@ -44,6 +44,7 @@ class PostgresDatabase(SQLDatabase):
     """
 
     supports_statement_timeout = True
+    supports_read_only_transaction = True
 
     def __init__(self, connection_string: str) -> None:
         self._connection_string = connection_string
@@ -93,30 +94,36 @@ class PostgresDatabase(SQLDatabase):
         parameters: Optional[list] = None,
         *,
         timeout_s: float | None = None,
+        read_only: bool = False,
     ) -> pd.DataFrame:
         """Run *sql*; with *timeout_s*, the server cancels it after that long.
 
         The cap is ``SET LOCAL statement_timeout`` inside a transaction, so it
         ends with the statement and never leaks onto the pooled connection.
+        With *read_only*, that transaction is ``READ ONLY``: the server refuses
+        any write, including one hidden in a function the parser can't see.
 
         Raises:
             StatementTimeout: the server cancelled the statement at the cap.
         """
         with self._pool.connection() as conn:
-            if timeout_s is None:
+            if timeout_s is None and not read_only:
                 return _fetch_frame(conn, sql, parameters)
             started = time.monotonic()
             try:
                 with conn.transaction():
-                    conn.execute(
-                        "SELECT set_config('statement_timeout', %s, true)",
-                        (f"{max(1, int(timeout_s * 1000))}ms",),
-                    )
+                    if read_only:
+                        conn.execute("SET TRANSACTION READ ONLY")
+                    if timeout_s is not None:
+                        conn.execute(
+                            "SELECT set_config('statement_timeout', %s, true)",
+                            (f"{max(1, int(timeout_s * 1000))}ms",),
+                        )
                     return _fetch_frame(conn, sql, parameters)
             except psycopg.errors.QueryCanceled as exc:
                 # QueryCanceled also covers pg_cancel_backend(); only the
                 # timeout we set is ours to relabel.
-                if "statement timeout" not in str(exc):
+                if timeout_s is None or "statement timeout" not in str(exc):
                     raise
                 raise StatementTimeout.since(timeout_s, started) from exc
 

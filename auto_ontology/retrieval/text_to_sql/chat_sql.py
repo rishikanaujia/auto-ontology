@@ -2,16 +2,18 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the SQL a chat turn issues: logged, and capped in time.
+"""Run the SQL a chat turn issues: checked read-only, logged, and capped in time.
 
-Both behaviours deliberately live here rather than in the connectors. A
+These behaviours deliberately live here rather than in the connectors. A
 connector's ``execute`` is the chokepoint for *all* SQL — ingestion
-introspection and column profiling included — where neither behaviour is
-wanted: logging there buries a question's few statements under hundreds of
+introspection and column profiling included — where they are not wanted:
+logging there buries a question's few statements under hundreds of
 housekeeping queries, and a short timeout would break metadata scans over a
 large ``information_schema``, which legitimately take minutes.
 
-Only agent-issued SQL reaches the calls here.
+Only agent-issued SQL reaches the calls here, which is why it is also where
+that SQL is refused unless it is a single read-only query (``sql_safety``) and,
+on engines that have one, run in a read-only transaction.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from typing import Any
 import pandas as pd
 
 from auto_ontology.infra.feature_flags import get_sql_query_timeout_seconds
+from auto_ontology.retrieval.text_to_sql.sql_safety import check_read_only
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +66,12 @@ def execute_chat_sql(
     kind: str = "chat SQL",
     timeout_s: float | None = None,
 ) -> pd.DataFrame:
-    """Log and run one agent-issued statement, capped in time.
+    """Check, log and run one agent-issued statement, capped in time.
+
+    Raises :class:`~auto_ontology.retrieval.text_to_sql.sql_safety.UnsafeSQLError`
+    before anything reaches the database unless *sql* is one read-only query.
+    A connector advertising ``supports_read_only_transaction`` also runs it in
+    a read-only transaction, so the engine refuses a write the parser missed.
 
     A user is waiting on the answer and the pipeline allows one stream at a
     time, so a runaway query would pin the slot. The cap is *timeout_s*, or
@@ -77,10 +85,15 @@ def execute_chat_sql(
     that doesn't advertise ``supports_statement_timeout`` is called unchanged,
     so the cap never breaks a connector with no way to honour it.
     """
+    dialect = getattr(connector, "dialect", None)
+    check_read_only(sql, dialect if isinstance(dialect, str) else None)
     log_chat_sql(connector, sql, kind=kind)
 
+    extra: dict[str, Any] = {}
+    if getattr(connector, "supports_read_only_transaction", False) is True:
+        extra["read_only"] = True
     if not getattr(connector, "supports_statement_timeout", False):
-        return connector.execute(sql)
+        return connector.execute(sql, **extra)
     if timeout_s is None:
         timeout_s = get_sql_query_timeout_seconds()
-    return connector.execute(sql, timeout_s=timeout_s)
+    return connector.execute(sql, timeout_s=timeout_s, **extra)

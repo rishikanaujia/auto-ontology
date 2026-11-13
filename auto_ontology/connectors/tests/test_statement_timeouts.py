@@ -886,3 +886,97 @@ def test_databricks_matches_the_timeout_sqlstate_only_as_a_sqlstate(
     from auto_ontology.connectors.databricks import _is_statement_timeout
 
     assert _is_statement_timeout(RuntimeError(message)) is expected
+
+
+# ----------------------------------------------------------------------
+# Read-only transactions for agent SQL
+# ----------------------------------------------------------------------
+
+
+def test_postgres_read_only_opens_a_read_only_transaction_first() -> None:
+    database, conn = _fake_postgres()
+
+    database.execute("SELECT 1", timeout_s=1.5, read_only=True)
+
+    assert conn.log == [
+        "BEGIN",
+        ("SET TRANSACTION READ ONLY", None),
+        ("SELECT set_config('statement_timeout', %s, true)", ("1500ms",)),
+        ("query", "SELECT 1"),
+        "COMMIT",
+    ]
+
+
+def test_postgres_read_only_without_a_timeout_still_uses_a_transaction() -> None:
+    database, conn = _fake_postgres()
+
+    database.execute("SELECT 1", read_only=True)
+
+    assert conn.log == [
+        "BEGIN",
+        ("SET TRANSACTION READ ONLY", None),
+        ("query", "SELECT 1"),
+        "COMMIT",
+    ]
+
+
+def test_live_postgres_refuses_a_write_in_a_read_only_transaction() -> None:
+    """The engine, not the parser, is the backstop for what parsing can't see."""
+    if not os.environ.get("POSTGRES_USER"):
+        pytest.skip("POSTGRES_* not set")
+    host = os.environ.get("POSTGRES_HOST", "localhost")
+    port = os.environ.get("POSTGRES_PORT", "5432")
+    user = os.environ["POSTGRES_USER"]
+    password = os.environ["POSTGRES_PASSWORD"]
+    try:
+        database = PostgresDatabase(
+            f"postgresql://{user}:{password}@{host}:{port}/postgres"
+        )
+    except Exception as exc:  # noqa: BLE001 — any failure means "no fixture DB"
+        pytest.skip(f"postgres not reachable: {exc}")
+    try:
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+            database.execute(
+                "CREATE TABLE _read_only_probe (x int)", timeout_s=5, read_only=True
+            )
+        # Reads still work, and the pooled connection is not left read-only.
+        assert database.execute("SELECT 1 AS v", read_only=True).iloc[0, 0] == 1
+        assert database.execute("SHOW transaction_read_only").iloc[0, 0] == "off"
+    finally:
+        database.execute("DROP TABLE IF EXISTS _read_only_probe")
+        database.close()
+
+
+def test_mysql_read_only_runs_in_a_read_only_transaction_and_rolls_back(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    cursor = _MySQLCursor(reject=())
+    rolled_back: list[bool] = []
+
+    class _Conn:
+        def cursor(self, **kwargs: Any) -> _MySQLCursor:
+            return cursor
+
+        def ping(self, **kwargs: Any) -> None:
+            return None
+
+        def rollback(self) -> None:
+            rolled_back.append(True)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "auto_ontology.connectors.mysql.mysql.connector.connect",
+        lambda **kwargs: _Conn(),
+    )
+    database = MySQLDatabase("mysql://u:p@db.example.com:3306/beaver")
+
+    database.execute("SELECT 1", timeout_s=1.5, read_only=True)
+
+    assert cursor.executed == [
+        ("SET SESSION max_execution_time = %s", (1500,)),
+        ("START TRANSACTION READ ONLY", None),
+        ("SELECT 1", None),
+    ]
+    assert rolled_back == [True]
