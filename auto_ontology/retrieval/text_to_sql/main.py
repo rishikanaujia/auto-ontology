@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import os
 import time
 from datetime import datetime
 from typing import Generator, cast
@@ -53,8 +54,17 @@ except (ValueError, EnvironmentError) as e:
     logger.error("Failed to initialize non-reasoning LLM client: %s", e)
     llm_client = None
 
+# Thinking cap for the agent's reasoning model, on the hosted NVIDIA API only.
+# A user is waiting: uncapped, nemotron-3.5-lightning spent ~11k reasoning tokens
+# (32k output in all) and ~10 minutes writing one four-join query. 0 = uncapped.
+_SQL_MAX_THINKING_TOKENS = int(
+    os.environ.get("TEXT_TO_SQL_MAX_THINKING_TOKENS", "4096")
+)
+
 try:
-    reasoning_llm_client = get_llm_client()
+    reasoning_llm_client = get_llm_client(
+        max_thinking_tokens=_SQL_MAX_THINKING_TOKENS or None
+    )
 except (ValueError, EnvironmentError) as e:
     logger.error("Failed to initialize reasoning LLM client: %s", e)
     reasoning_llm_client = None

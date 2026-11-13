@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from openai import LengthFinishReasonError
 from pydantic import BaseModel
 
 from auto_ontology.utils import llm_invoke
@@ -497,3 +498,282 @@ def test_missing_reasoning_client_keeps_the_original_failure(monkeypatch: Any) -
     monkeypatch.setattr(llm_invoke, "get_llm_client", unavailable)
 
     assert llm_invoke.invoke_with_structured_output(primary, [], _Schema) is None
+
+
+def _client_for(base_url: str, model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"):
+    return llm_invoke._build_client(
+        model=model,
+        api_key="nvapi-test",
+        base_url=base_url,
+        temperature=0.0,
+        max_tokens=64,
+    )
+
+
+def test_the_hosted_nvidia_api_asks_for_structured_output_through_response_format() -> (
+    None
+):
+    """build.nvidia.com rejects the nvext.guided_json that ChatNVIDIA sends."""
+    from langchain_openai import ChatOpenAI
+
+    llm = _client_for("https://integrate.api.nvidia.com/v1")
+
+    assert isinstance(llm, ChatOpenAI)
+    bound = llm.with_structured_output(_Schema).first
+    assert bound.kwargs["response_format"]["type"] == "json_schema"
+    assert "nvext" not in bound.kwargs
+
+
+def test_the_hosted_nvidia_api_keeps_the_requested_temperature() -> None:
+    """Unlike gpt-5.x on the openai/ path, NVIDIA models accept a temperature."""
+    assert _client_for("https://integrate.api.nvidia.com/v1").temperature == 0.0
+
+
+def test_a_self_hosted_nim_stays_on_chatnvidia() -> None:
+    from langchain_nvidia_ai_endpoints import ChatNVIDIA
+
+    assert isinstance(_client_for("http://nim-llm:8000/v1"), ChatNVIDIA)
+
+
+def test_a_lookalike_host_is_not_the_hosted_nvidia_api() -> None:
+    assert not llm_invoke._is_hosted_nvidia_api(
+        "https://integrate.api.nvidia.com.example.org/v1"
+    )
+
+
+_HOSTED = "https://integrate.api.nvidia.com/v1"
+
+
+def test_the_non_reasoning_role_turns_thinking_off_on_the_hosted_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(llm_invoke, "_NON_REASONING_API_KEY", "nvapi-test")
+    monkeypatch.setattr(llm_invoke, "_NON_REASONING_BASE_URL", _HOSTED)
+    monkeypatch.setattr(
+        llm_invoke, "_NON_REASONING_MODEL_NAME", "nvidia/nemotron-3.5-lightning-30b-a3b"
+    )
+
+    client = llm_invoke.get_non_reasoning_llm_client()
+
+    assert client.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def test_the_reasoning_role_keeps_thinking_on_the_hosted_api() -> None:
+    assert _client_for(_HOSTED).extra_body is None
+
+
+def test_a_client_that_ran_out_of_tokens_gets_one_with_room_and_time() -> None:
+    roomier = llm_invoke._with_more_room(_client_for(_HOSTED))
+
+    assert roomier is not None
+    assert roomier.max_tokens == llm_invoke._LENGTH_RETRY_MAX_TOKENS
+    assert roomier.request_timeout == llm_invoke._LENGTH_RETRY_TIMEOUT_S
+    assert roomier.openai_api_key.get_secret_value() == "nvapi-test"
+    assert roomier.extra_body is None
+
+
+def test_more_room_keeps_thinking_off_for_a_non_reasoning_client() -> None:
+    quick = llm_invoke._build_client(
+        model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        api_key="nvapi-test",
+        base_url=_HOSTED,
+        temperature=0.0,
+        max_tokens=1024,
+        thinking=False,
+    )
+
+    roomier = llm_invoke._with_more_room(quick)
+
+    assert roomier is not None
+    assert roomier.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def test_no_more_room_off_the_hosted_api_or_at_the_ceiling() -> None:
+    assert llm_invoke._with_more_room(_client_for("http://nim-llm:8000/v1")) is None
+    at_ceiling = llm_invoke._build_client(
+        model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        api_key="nvapi-test",
+        base_url=_HOSTED,
+        temperature=0.0,
+        max_tokens=llm_invoke._LENGTH_RETRY_MAX_TOKENS,
+    )
+    assert llm_invoke._with_more_room(at_ceiling) is None
+
+
+class _OutOfTokens:
+    """A client whose structured call always stops at the length limit."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def with_structured_output(self, _schema: Any, **_kwargs: Any) -> "_OutOfTokens":
+        return self
+
+    def invoke(self, _messages: Any) -> Any:
+        self.calls += 1
+        raise LengthFinishReasonError(completion=MagicMock())
+
+
+class _Answers:
+    def __init__(self, answer: Any) -> None:
+        self.answer = answer
+        self.calls = 0
+
+    def with_structured_output(self, _schema: Any, **_kwargs: Any) -> "_Answers":
+        return self
+
+    def invoke(self, _messages: Any) -> Any:
+        self.calls += 1
+        return self.answer
+
+
+class _Answer(BaseModel):
+    ok: bool
+
+
+def test_running_out_of_tokens_retries_once_on_a_client_with_room(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    short, roomy = _OutOfTokens(), _Answers(_Answer(ok=True))
+    monkeypatch.setattr(llm_invoke, "_with_more_room", lambda llm: roomy)
+
+    result = llm_invoke.safe_invoke_with_structured_output(
+        short, [HumanMessage(content="q")], _Answer
+    )
+
+    assert result == _Answer(ok=True)
+    assert (short.calls, roomy.calls) == (1, 1)
+
+
+def test_running_out_of_tokens_with_no_room_to_give_still_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    short = _OutOfTokens()
+    monkeypatch.setattr(llm_invoke, "_with_more_room", lambda llm: None)
+
+    with pytest.raises(LengthFinishReasonError):
+        llm_invoke.safe_invoke_with_structured_output(
+            short, [HumanMessage(content="q")], _Answer
+        )
+    assert short.calls == 1
+
+
+def test_a_thinking_cap_reaches_the_hosted_api_as_nvext() -> None:
+    capped = llm_invoke._build_client(
+        model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        api_key="nvapi-test",
+        base_url=_HOSTED,
+        temperature=0.0,
+        max_tokens=8192,
+        max_thinking_tokens=4096,
+    )
+
+    assert capped.extra_body == {"nvext": {"max_thinking_tokens": 4096}}
+
+
+def test_thinking_off_wins_over_a_cap() -> None:
+    assert llm_invoke._hosted_extra_body(False, 4096) == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+
+
+def test_more_room_keeps_the_thinking_cap() -> None:
+    capped = llm_invoke._build_client(
+        model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        api_key="nvapi-test",
+        base_url=_HOSTED,
+        temperature=0.0,
+        max_tokens=8192,
+        max_thinking_tokens=4096,
+    )
+
+    roomier = llm_invoke._with_more_room(capped)
+
+    assert roomier is not None
+    assert roomier.extra_body == {"nvext": {"max_thinking_tokens": 4096}}
+
+
+def test_running_out_of_tokens_logs_what_was_written(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    completion = MagicMock()
+    completion.choices[0].message.content = '{"reasoning": "' + "again " * 200
+    short = _OutOfTokens()
+    short.invoke = MagicMock(side_effect=LengthFinishReasonError(completion=completion))
+    monkeypatch.setattr(llm_invoke, "_with_more_room", lambda llm: None)
+
+    with pytest.raises(LengthFinishReasonError):
+        llm_invoke.safe_invoke_with_structured_output(
+            short, [HumanMessage(content="q")], _Answer
+        )
+
+    assert "again again" in caplog.text
+    assert "1215 chars" in caplog.text
+
+
+def test_a_repetition_loop_is_recognised() -> None:
+    """Both loops seen on the intent check: whitespace, and a short fragment."""
+    assert llm_invoke._is_repetition_loop('{ "reasoning": "fine' + " \n" * 150)
+    assert llm_invoke._is_repetition_loop('{ "reasoning": "x' + "_1" * 150)
+    assert llm_invoke._is_repetition_loop("so " + "the join is wrong; " * 20)
+
+
+def test_ordinary_long_output_is_not_a_loop() -> None:
+    prose = (
+        '{"reasoning": "The query joins ORDERS to CUSTOMER on O_CUSTKEY, then '
+        "CUSTOMER to NATION and NATION to REGION, filters 1995 order dates, sums "
+        "extended price net of discount per line item and groups by region name, "
+        'which matches the question.", "is_valid": true, "join_issues": []}'
+    )
+    assert len(prose) > llm_invoke._LOOP_TAIL_CHARS
+    assert not llm_invoke._is_repetition_loop(prose)
+    assert not llm_invoke._is_repetition_loop("   ")
+    assert not llm_invoke._is_repetition_loop(None)
+
+
+def test_a_whitespace_loop_is_not_given_a_bigger_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """More room only buys more whitespace; fail fast so the fallback can run."""
+    completion = MagicMock()
+    completion.choices[0].message.content = '{ "reasoning": "ok' + " \n" * 150
+    short = _OutOfTokens()
+    short.invoke = MagicMock(side_effect=LengthFinishReasonError(completion=completion))
+    roomy = _Answers(_Answer(ok=True))
+    monkeypatch.setattr(llm_invoke, "_with_more_room", lambda llm: roomy)
+
+    with pytest.raises(LengthFinishReasonError):
+        llm_invoke.safe_invoke_with_structured_output(
+            short, [HumanMessage(content="q")], _Answer
+        )
+    assert roomy.calls == 0
+
+
+def test_a_listed_openai_compatible_gateway_uses_chatopenai(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LiteLLM-style names carry no prefix; ChatNVIDIA's nvext breaks Anthropic."""
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.setenv("OPENAI_COMPATIBLE_HOSTS", "gw.example.com, other.example")
+
+    llm = _client_for("https://GW.example.com/v1", model="claude-haiku-4-5")
+
+    assert isinstance(llm, ChatOpenAI)
+    assert _structured_output_kwargs(llm) == {
+        "method": "function_calling",
+        "tool_choice": None,
+    }
+
+
+def test_an_unlisted_gateway_stays_on_chatnvidia(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain_nvidia_ai_endpoints import ChatNVIDIA
+
+    monkeypatch.setenv("OPENAI_COMPATIBLE_HOSTS", "gw.example.com")
+
+    assert isinstance(
+        _client_for("https://unlisted.example.com/v1", model="claude-haiku-4-5"),
+        ChatNVIDIA,
+    )

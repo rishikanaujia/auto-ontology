@@ -12,9 +12,11 @@ import threading
 import time
 import weakref
 from typing import Iterator, Type, TypeVar
+from urllib.parse import urlparse
 
 import requests as _requests
 from langchain_core.language_models import BaseChatModel
+from openai import LengthFinishReasonError
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
@@ -211,6 +213,79 @@ _NON_REASONING_MODEL_NAME = resolve("NON_REASONING", "MODEL")
 _NON_REASONING_API_KEY = resolve("NON_REASONING", "API_KEY")
 
 
+# The hosted NVIDIA API catalog (build.nvidia.com, ``nvapi-`` keys). Its
+# OpenAI-compatible endpoint takes structured output as ``response_format``
+# (json_schema) or a top-level ``guided_json``, but rejects the
+# ``nvext.guided_json`` that ``ChatNVIDIA.with_structured_output`` sends::
+#
+#     [400] Failed to deserialize the JSON body into the target type:
+#     unknown field `guided_json`, expected one of `greed_sampling`, ...
+#
+# Measured against nvidia/nemotron-3.5-lightning-30b-a3b: nvext fails every
+# time, response_format succeeds every time. Self-hosted NIMs keep ChatNVIDIA.
+_HOSTED_NVIDIA_API_HOSTS = frozenset({"integrate.api.nvidia.com"})
+
+
+def _is_hosted_nvidia_api(base_url: str) -> bool:
+    """True when *base_url* points at the hosted NVIDIA API catalog."""
+    return (urlparse(base_url).hostname or "").lower() in _HOSTED_NVIDIA_API_HOSTS
+
+
+def _openai_compatible_hosts() -> frozenset[str]:
+    """Hosts from ``OPENAI_COMPATIBLE_HOSTS`` (comma-separated), lower-cased.
+
+    For an OpenAI-compatible gateway (LiteLLM, vLLM, ...) whose model names carry
+    no ``openai/``-style prefix, e.g. ``claude-haiku-4-5`` behind LiteLLM.
+    ``ChatNVIDIA`` would send its ``nvext`` extension, which such a gateway passes
+    through and the provider rejects (Anthropic: 400 invalid_request_error).
+    """
+    raw = os.environ.get("OPENAI_COMPATIBLE_HOSTS", "")
+    return frozenset(h.strip().lower() for h in raw.split(",") if h.strip())
+
+
+def _is_openai_compatible_host(base_url: str) -> bool:
+    """True when *base_url*'s host is listed in ``OPENAI_COMPATIBLE_HOSTS``."""
+    return (urlparse(base_url).hostname or "").lower() in _openai_compatible_hosts()
+
+
+# The nvapi- defaults put one reasoning model (nemotron-3.5-lightning) in both
+# roles, but call sites size max_tokens for an answer, not for thinking. Measured
+# on the SQL-attribute suggester (max_tokens=8192): 5-16k reasoning tokens, and
+# about half the calls end with finish_reason=length and no answer at all. Such a
+# call is retried once on a fresh client with this much room and time. A copy of
+# the old client would not do: its HTTP client is built with the old timeout.
+_LENGTH_RETRY_MAX_TOKENS = int(os.environ.get("LLM_LENGTH_RETRY_MAX_TOKENS", "32768"))
+_LENGTH_RETRY_TIMEOUT_S = int(os.environ.get("LLM_LENGTH_RETRY_TIMEOUT_S", "300"))
+
+# Turns a hosted model's thinking off. The non-reasoning role sends it: those are
+# the agent's fast steps (intent, extraction, checks), and with thinking on the
+# same model spends a minute and thousands of tokens on each of them.
+_NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def _hosted_extra_body(thinking: bool, max_thinking_tokens: int | None) -> dict | None:
+    """The hosted-API request extras for a thinking mode.
+
+    ``nvext.max_thinking_tokens`` is the hosted endpoint's thinking cap. Measured
+    on nemotron-3.5-lightning: a cap of 1024 stops reasoning at 1023 tokens and
+    the call at ~12s, against 11-13k reasoning tokens and ~2 min uncapped. A
+    top-level ``max_thinking_tokens`` is rejected (400 "Unsupported parameter").
+    """
+    if not thinking:
+        return _NO_THINKING
+    if max_thinking_tokens:
+        return {"nvext": {"max_thinking_tokens": max_thinking_tokens}}
+    return None
+
+
+def _thinking_of(llm: BaseChatModel) -> tuple[bool, int | None]:
+    """The (*thinking*, *max_thinking_tokens*) a hosted client was built with."""
+    extra = getattr(llm, "extra_body", None) or {}
+    if extra == _NO_THINKING:
+        return False, None
+    return True, (extra.get("nvext") or {}).get("max_thinking_tokens")
+
+
 def _build_client(
     *,
     model: str,
@@ -218,14 +293,23 @@ def _build_client(
     base_url: str,
     temperature: float,
     max_tokens: int,
+    thinking: bool = True,
+    max_thinking_tokens: int | None = None,
+    timeout_s: float = LLM_INVOKE_TIMEOUT_S,
 ) -> BaseChatModel:
     """Build a chat client for the given model/endpoint.
 
-    OpenAI-family models (``openai/``, ``azure/``, ``aws/`` prefixes) go through
-    ``ChatOpenAI``, which supports structured output. Everything else uses
-    ``ChatNVIDIA``.
+    OpenAI-family models (``openai/``, ``azure/``, ``aws/`` prefixes) and hosts
+    listed in ``OPENAI_COMPATIBLE_HOSTS`` go through ``ChatOpenAI``, which
+    supports structured output. So does the hosted NVIDIA API (see
+    ``_HOSTED_NVIDIA_API_HOSTS``). Everything else uses ``ChatNVIDIA``.
+
+    *thinking*, *max_thinking_tokens* and *timeout_s* apply to the hosted NVIDIA
+    API only.
     """
-    if model.startswith(("openai/", "azure/", "aws/")):
+    if model.startswith(("openai/", "azure/", "aws/")) or _is_openai_compatible_host(
+        base_url
+    ):
         from langchain_openai import ChatOpenAI
 
         return ChatOpenAI(
@@ -239,6 +323,20 @@ def _build_client(
             max_tokens=max_tokens,
             timeout=LLM_INVOKE_TIMEOUT_S,
             max_retries=0,
+        )
+
+    if _is_hosted_nvidia_api(base_url):
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout_s,
+            max_retries=0,
+            extra_body=_hosted_extra_body(thinking, max_thinking_tokens),
         )
 
     from langchain_nvidia_ai_endpoints import ChatNVIDIA
@@ -259,6 +357,7 @@ def get_llm_client(
     model: str | None = None,
     temperature: float = 0.0,
     max_tokens: int = 8192,
+    max_thinking_tokens: int | None = None,
 ) -> BaseChatModel:
     """Create an LLM client for the main reasoning model.
 
@@ -266,6 +365,9 @@ def get_llm_client(
     ----------
     model : str | None
         Override the default ``REASONING_MODEL`` env var for this client.
+    max_thinking_tokens : int | None
+        Cap the model's thinking on the hosted NVIDIA API; ``None`` leaves it
+        uncapped. Ignored on other endpoints.
     """
     if not _API_KEY:
         raise EnvironmentError("REASONING_API_KEY is not set")
@@ -276,6 +378,7 @@ def get_llm_client(
         base_url=_BASE_URL,
         temperature=temperature,
         max_tokens=max_tokens,
+        max_thinking_tokens=max_thinking_tokens,
     )
 
 
@@ -305,9 +408,76 @@ def get_non_reasoning_llm_client(
         base_url=_NON_REASONING_BASE_URL,
         temperature=temperature,
         max_tokens=max_tokens,
+        thinking=False,
     )
     _remember_non_reasoning(client)
     return client
+
+
+def _with_more_room(llm: BaseChatModel) -> BaseChatModel | None:
+    """A fresh hosted-NVIDIA client like *llm* with the length-retry budget.
+
+    ``None`` when *llm* is not a hosted-NVIDIA client or already has that much
+    room, so the caller re-raises instead of retrying the same request.
+    """
+    from langchain_openai import ChatOpenAI
+
+    if not isinstance(llm, ChatOpenAI):
+        return None
+    if not _is_hosted_nvidia_api(str(llm.openai_api_base or "")):
+        return None
+    if (llm.max_tokens or 0) >= _LENGTH_RETRY_MAX_TOKENS:
+        return None
+    api_key = llm.openai_api_key
+    thinking, max_thinking_tokens = _thinking_of(llm)
+    return _build_client(
+        model=llm.model_name,
+        api_key=api_key.get_secret_value() if api_key else "",
+        base_url=str(llm.openai_api_base),
+        temperature=llm.temperature if llm.temperature is not None else 0.0,
+        max_tokens=_LENGTH_RETRY_MAX_TOKENS,
+        thinking=thinking,
+        max_thinking_tokens=max_thinking_tokens,
+        timeout_s=_LENGTH_RETRY_TIMEOUT_S,
+    )
+
+
+def _partial_text(exc: LengthFinishReasonError) -> str | None:
+    """What a call wrote before it hit the length limit, if the error carries it."""
+    try:
+        return exc.completion.choices[0].message.content or ""
+    except (AttributeError, IndexError, TypeError):
+        return None
+
+
+def _partial_output(text: str | None) -> str:
+    """Head and tail of *text* for a log line."""
+    if text is None:
+        return "unavailable"
+    if len(text) <= 400:
+        return repr(text)
+    return f"{len(text)} chars, head={text[:200]!r} … tail={text[-200:]!r}"
+
+
+# A model stuck repeating itself until max_tokens. Seen on the intent check,
+# both after a paragraph of "reasoning": newlines and spaces (guided JSON lets
+# whitespace run on, and the hosted endpoint ignores
+# ``guided_whitespace_pattern``), and "_1_1_1..." inside a string. A bigger
+# budget only buys more repetition -- 300s per retry -- so a call that ran out
+# this way is not given one. The tail is checked for a repeating unit of up to
+# _LOOP_MAX_PERIOD chars across its last _LOOP_TAIL_CHARS.
+_LOOP_TAIL_CHARS = 200
+_LOOP_MAX_PERIOD = 32
+
+
+def _is_repetition_loop(text: str | None) -> bool:
+    """True when *text* ends in one short unit repeated, whitespace included."""
+    if not text or len(text) < _LOOP_TAIL_CHARS:
+        return False
+    tail = text[-_LOOP_TAIL_CHARS:]
+    return any(
+        tail[period:] == tail[:-period] for period in range(1, _LOOP_MAX_PERIOD + 1)
+    )
 
 
 # Identity of every live non-reasoning client. Model name is not enough: the two
@@ -581,6 +751,41 @@ def safe_invoke_with_structured_output(
                 time.sleep(wait)
                 continue
             raise
+        except LengthFinishReasonError as e:
+            # Out of output tokens before any answer: retrying at the same budget
+            # mostly fails the same way, so retry once with room to finish.
+            # The partial output is logged because it is the only evidence of
+            # *why* — long thinking leaves it empty, a runaway answer does not.
+            text = _partial_text(e)
+            partial = _partial_output(text)
+            if _is_repetition_loop(text):
+                logger.warning(
+                    "%s ran out of output tokens in a repetition loop — not "
+                    "retrying with a bigger budget; partial output: %s",
+                    schema_name,
+                    partial,
+                )
+                raise
+            roomier = _with_more_room(llm)
+            if roomier is None or attempt == RETRY_MAX_ATTEMPTS - 1:
+                logger.warning(
+                    "%s ran out of output tokens; partial output: %s",
+                    schema_name,
+                    partial,
+                )
+                raise
+            logger.warning(
+                "%s ran out of output tokens on attempt %d/%d — retrying with "
+                "max_tokens=%d and a %ds timeout; partial output: %s",
+                schema_name,
+                attempt + 1,
+                RETRY_MAX_ATTEMPTS,
+                _LENGTH_RETRY_MAX_TOKENS,
+                _LENGTH_RETRY_TIMEOUT_S,
+                partial,
+            )
+            llm = roomier
+            continue
         except ValidationError as e:
             if attempt < RETRY_MAX_ATTEMPTS - 1:
                 if attempt == 0:
