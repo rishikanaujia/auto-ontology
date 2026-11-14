@@ -91,12 +91,59 @@ def _block_nodes(select: exp.Select) -> dict[str, _Node]:
     return nodes
 
 
-def _owner(col: exp.Column, nodes: dict[str, _Node]) -> _Node | None:
-    """The node *col* belongs to; unqualified only resolves in a 1-node block."""
+ColumnsOf = Callable[[_Node], set[str]]
+
+
+def _columns_resolver(database_name: str | None, key_lookup: KeyLookup) -> ColumnsOf:
+    """Lower-cased column names a node exposes, looked up once per node.
+
+    A table's come from the catalog (``key_lookup(...)["columns"]``); a derived
+    table's are its projection's output names.
+    """
+    cache: dict[int, set[str]] = {}
+
+    def columns_of(node: _Node) -> set[str]:
+        if id(node.expr) in cache:
+            return cache[id(node.expr)]
+        names: set[str] = set()
+        if isinstance(node.expr, exp.Table):
+            try:
+                keys = key_lookup(node.expr.name, database_name)
+                names = {c.lower() for c in keys.get("columns") or []}
+            except Exception:  # noqa: BLE001 - unknown, resolved elsewhere or not
+                logger.debug("column lookup failed for %s", node.expr.name)
+        elif isinstance(node.expr.this, exp.Query):
+            names = {
+                p.alias_or_name.lower()
+                for p in node.expr.this.selects
+                if p.alias_or_name
+            }
+        cache[id(node.expr)] = names
+        return names
+
+    return columns_of
+
+
+def _owner(
+    col: exp.Column, nodes: dict[str, _Node], columns_of: ColumnsOf | None = None
+) -> _Node | None:
+    """The node *col* belongs to, or ``None`` when that can't be told.
+
+    A qualified column resolves by its qualifier. An unqualified one resolves
+    when the block has a single node, or when exactly one node has a column of
+    that name -- models often drop the qualifier on prefixed names such as
+    ``SUM("C_ACCTBAL")`` over ``customer JOIN orders``.
+    """
     if col.table:
         return nodes.get(col.table.lower())
-    distinct = {id(n.expr): n for n in nodes.values()}
-    return next(iter(distinct.values())) if len(distinct) == 1 else None
+    distinct = list({id(n.expr): n for n in nodes.values()}.values())
+    if len(distinct) == 1:
+        return distinct[0]
+    if columns_of is None:
+        return None
+    name = col.name.lower()
+    holders = [n for n in distinct if name in columns_of(n)]
+    return holders[0] if len(holders) == 1 else None
 
 
 def _in_this_block(node: exp.Expression, select: exp.Select) -> bool:
@@ -115,7 +162,7 @@ def _is_condition(col: exp.Column, stop: exp.Expression) -> bool:
 
 
 def _measured(
-    select: exp.Select, nodes: dict[str, _Node]
+    select: exp.Select, nodes: dict[str, _Node], columns_of: ColumnsOf
 ) -> list[tuple[_Node, exp.Expression]]:
     """(node, aggregate) for every node whose values a multipliable aggregate reads."""
     found: list[tuple[_Node, exp.Expression]] = []
@@ -130,7 +177,7 @@ def _measured(
         for col in agg.find_all(exp.Column):
             if not _in_this_block(col, select) or _is_condition(col, agg):
                 continue
-            node = _owner(col, nodes)
+            node = _owner(col, nodes, columns_of)
             if node is None:
                 continue
             mark = (node.key, id(agg))
@@ -161,12 +208,13 @@ def _equalities(select: exp.Select) -> list[exp.EQ]:
 
 
 def _edges(
-    select: exp.Select, nodes: dict[str, _Node]
+    select: exp.Select, nodes: dict[str, _Node], columns_of: ColumnsOf
 ) -> dict[tuple[str, str], list[exp.Column]]:
     """(from_key, to_key) -> the to-side's join columns."""
     edges: dict[tuple[str, str], list[exp.Column]] = {}
     for eq in _equalities(select):
-        a, b = _owner(eq.left, nodes), _owner(eq.right, nodes)
+        a = _owner(eq.left, nodes, columns_of)
+        b = _owner(eq.right, nodes, columns_of)
         if a is None or b is None or a.key == b.key:
             continue
         edges.setdefault((a.key, b.key), []).append(eq.right)
@@ -227,10 +275,11 @@ def detect_fan_out(
         nodes = _block_nodes(select)
         if len({id(n.expr) for n in nodes.values()}) < 2:
             continue
-        edges = _edges(select, nodes)
+        columns_of = _columns_resolver(database_name, key_lookup)
+        edges = _edges(select, nodes, columns_of)
         if not edges:
             continue
-        for start, agg in _measured(select, nodes):
+        for start, agg in _measured(select, nodes, columns_of):
             reason = _walk(start, agg, nodes, edges, database_name, key_lookup, probe)
             if reason:
                 return reason

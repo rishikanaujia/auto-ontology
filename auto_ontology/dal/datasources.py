@@ -1492,8 +1492,9 @@ def find_table_key_columns(
     from ``catalog_table.pk`` (set at ingestion from the DDL); ``unique`` comes
     from ``catalog_column.is_unique`` (set from observed-data profiling — see
     :func:`store_column_uniqueness`), so it also catches a unique-in-practice
-    column with no declared constraint. Returns ``{"pk": [], "unique": []}``
-    (not ``None``) when no match is found.
+    column with no declared constraint. ``columns`` lists every column of the
+    table, so a caller can tell which table an unqualified column belongs to.
+    Returns ``{"pk": [], "unique": []}`` (not ``None``) when no match is found.
     """
     empty: dict[str, list[str]] = {"pk": [], "unique": []}
     if not table_name:
@@ -1518,13 +1519,15 @@ def find_table_key_columns(
         return empty
     table_id, pk = rows[0]["id"], rows[0]["pk"]
     pk_cols = [str(c).lower() for c in (pk or [])]
-    unique_rows = store().query_read(
-        select(s.catalog_column.c.name).where(
+    column_rows = store().query_read(
+        select(s.catalog_column.c.name, s.catalog_column.c.is_unique).where(
             s.catalog_column.c.table_id == table_id,
-            s.catalog_column.c.is_unique.is_(True),
         )
     )
     unique_cols = list(
-        dict.fromkeys(r["name"].lower() for r in unique_rows if r["name"])
+        dict.fromkeys(
+            r["name"].lower() for r in column_rows if r["name"] and r["is_unique"]
+        )
     )
-    return {"pk": pk_cols, "unique": unique_cols}
+    all_cols = list(dict.fromkeys(r["name"].lower() for r in column_rows if r["name"]))
+    return {"pk": pk_cols, "unique": unique_cols, "columns": all_cols}

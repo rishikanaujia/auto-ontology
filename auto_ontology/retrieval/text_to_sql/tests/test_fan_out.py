@@ -36,8 +36,52 @@ _REPEATS = {
 }
 
 
+_COLUMNS = {
+    "customer": ["c_custkey", "c_name", "c_nationkey", "c_acctbal", "c_mktsegment"],
+    "orders": ["o_orderkey", "o_custkey", "o_totalprice", "o_orderdate"],
+    "lineitem": ["l_orderkey", "l_quantity", "l_extendedprice", "l_discount"],
+}
+
+
 def _lookup(table: str, database: str | None) -> dict:
-    return {"pk": [], "unique": _UNIQUE.get(table.lower(), [])}
+    return {
+        "pk": [],
+        "unique": _UNIQUE.get(table.lower(), []),
+        "columns": _COLUMNS.get(table.lower(), []),
+    }
+
+
+def test_an_unqualified_measure_is_resolved_through_the_catalog() -> None:
+    """Exactly what the agent wrote for "total balance of customers with an
+    order": the measure has no table qualifier, so only the catalog's column
+    list says it is CUSTOMER's -- and ORDERS repeats per customer."""
+    reason = _check(
+        'SELECT SUM("C_ACCTBAL") AS total_account_balance '
+        'FROM "SNOWFLAKE_SAMPLE_DATA"."TPCH_SF1"."CUSTOMER" AS cust '
+        'INNER JOIN "SNOWFLAKE_SAMPLE_DATA"."TPCH_SF1"."ORDERS" AS ord '
+        'ON cust."C_CUSTKEY" = ord."O_CUSTKEY"',
+        _Probe(),
+    )
+
+    assert "fan-out" in reason and "CUSTOMER" in reason
+
+
+def test_an_unqualified_column_on_two_tables_stays_unresolved() -> None:
+    """A name both tables have can't be attributed; it is left alone."""
+    assert (
+        detect_fan_out(
+            "SELECT SUM(amount) FROM a JOIN b ON a.id = b.a_id",
+            None,
+            None,
+            key_lookup=lambda t, d: {
+                "pk": [],
+                "unique": [],
+                "columns": ["amount", "id", "a_id"],
+            },
+            probe=lambda table, cols: True,
+        )
+        == ""
+    )
 
 
 class _Probe:
