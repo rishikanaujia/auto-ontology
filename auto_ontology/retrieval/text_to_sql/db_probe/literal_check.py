@@ -15,7 +15,9 @@ runtime from (1) the generated SQL itself and (2) live read-only probes:
   ``SELECT DISTINCT col`` and seeing if the value set is small — no reliance on
   a declared ``TEXT``/``VARCHAR`` type;
 - a literal is only flagged when it is a *near-miss* of a real value (wrong
-  case / spelling / spacing). A literal with no close real counterpart is left
+  case / spelling / spacing), or when its words all appear inside real values
+  (``'Close'`` for a column storing ``'post-market_close'``, ``'USD/INR'`` for
+  one storing ``'usd_inr'``). A literal with no such real counterpart is left
   alone, because an empty result can be the correct answer.
 
 A column whose value set is too large to judge wholesale is not skipped
@@ -92,6 +94,34 @@ def _text_cast(column_sql: str, dialect: Optional[str]) -> str:
 
 def _norm(value: Any) -> str:
     return str(value).strip().casefold()
+
+
+# Letters and digits; underscores, hyphens, slashes and spaces all separate.
+_WORD = re.compile(r"[^\W_]+")
+# A word shorter than this matches inside too many unrelated values to mean much.
+_MIN_WORD_LEN = 2
+# How many word matches to hand back; shortest first, so the plainest one leads.
+_MAX_WORD_MATCHES = 5
+
+
+def _words(value: Any) -> set[str]:
+    return {w.casefold() for w in _WORD.findall(str(value)) if len(w) >= _MIN_WORD_LEN}
+
+
+def _values_containing_words(used: str, actual: list[str]) -> list[str]:
+    """Real values that contain every word of *used*, shortest first.
+
+    Catches what a spelling comparison can't: the model writes the name a
+    person would say (``'Close'``, ``'USD/INR'``) while the column stores a
+    code built from it (``'post-market_close'``, ``'usd_inr'``). The two share
+    no prefix and differ in length, so ``difflib`` scores them far apart, yet
+    every word of the literal is right there in the stored value.
+    """
+    wanted = _words(used)
+    if not wanted:
+        return []
+    hits = {str(v) for v in actual if wanted <= _words(v)}
+    return sorted(hits, key=lambda v: (len(v), v))[:_MAX_WORD_MATCHES]
 
 
 def _string_predicates(tree: exp.Expression) -> list[tuple[exp.Column, list[str]]]:
@@ -349,6 +379,41 @@ def _fetch_case_variants(
     if not res["ok"] or not res["rows"]:
         return []
     return [str(v) for v in (_first_value(r) for r in res["rows"]) if v is not None]
+
+
+def _fetch_word_variants(
+    executor: ProbeExecutor,
+    table_node: exp.Table,
+    col: exp.Column,
+    dialect: Optional[str],
+    literal: str,
+) -> list[str]:
+    """Real values in ``col`` containing every word of *literal*.
+
+    The high-cardinality counterpart of ``_values_containing_words``: one
+    ``LIKE`` per word narrows the column to candidates, and the same word test
+    then drops the ones where a word only matched inside a longer word
+    (``'usd'`` in ``'usdx'``). Words are letters and digits only, so they need
+    no ``LIKE`` escaping.
+    """
+    words = sorted(_words(literal))
+    if not words:
+        return []
+    table_ref, col_ref = _probe_refs(table_node, col, dialect)
+    folded = f"LOWER({_text_cast(col_ref, dialect)})"
+    conditions = " AND ".join(
+        f"{folded} LIKE {exp.Literal.string(f'%{w}%').sql(dialect=dialect or None)}"
+        for w in words
+    )
+    sql = (
+        f"SELECT DISTINCT {col_ref} AS value FROM {table_ref} "
+        f"WHERE {conditions} LIMIT {DB_PROBE_LOW_CARD_THRESHOLD}"
+    )
+    res = executor.run(sql, purpose="value_check_words")
+    if not res["ok"] or not res["rows"]:
+        return []
+    found = [str(v) for v in (_first_value(r) for r in res["rows"]) if v is not None]
+    return _values_containing_words(literal, found)
 
 
 def _fetch_range(
@@ -727,8 +792,12 @@ def _check_high_card_literals(
         if _literal_exists(executor, table_node, col, dialect, used) is not False:
             continue  # present, or probe failed — either way nothing to claim
         variants = _fetch_case_variants(executor, table_node, col, dialect, used)
+        match = "case"
+        if not variants and executor.budget_left:
+            variants = _fetch_word_variants(executor, table_node, col, dialect, used)
+            match = "words"
         if not variants:
-            continue  # no case variant either — absence may be the right answer
+            continue  # no variant either — absence may be the right answer
         out.append(
             {
                 "kind": "string",
@@ -736,6 +805,7 @@ def _check_high_card_literals(
                 "column": col.name,
                 "used": used,
                 "suggested": variants,
+                "match": match,
                 # Deliberately empty: the column has too many distinct values to
                 # quote back, and the variants above are the whole point anyway.
                 "actual": [],
@@ -843,12 +913,17 @@ def find_literal_mismatches(
                     )
                 continue
 
+            match = "case"
             if siblings:  # case / whitespace mismatch
                 suggested = siblings
             else:
+                match = "spelling"
                 suggested = difflib.get_close_matches(
                     used, actual, n=3, cutoff=_CLOSE_MATCH_CUTOFF
                 )
+                if not suggested:
+                    match = "words"
+                    suggested = _values_containing_words(used, actual)
             if not suggested:  # no near-miss → value legitimately absent, leave it
                 continue
             mismatches.append(
@@ -858,6 +933,7 @@ def find_literal_mismatches(
                     "column": col.name,
                     "used": used,
                     "suggested": suggested,
+                    "match": match,
                     "actual": actual,
                 }
             )
@@ -903,10 +979,17 @@ def _render_string_mismatch(m: dict[str, Any]) -> str:
         else ""
     )
     suggested = ", ".join(str(v) for v in m["suggested"])
+    if m.get("match") == "words":
+        found = (
+            f"Real value(s) containing those words: {suggested}. Use the one the "
+            f"question means, exactly as stored."
+        )
+    else:
+        found = f"Closest real value(s): {suggested}."
     return (
         f"- Column {m['table']}.{m['column']}: your filter used '{m['used']}', "
         f"which does not exist in the database and returns no rows. "
-        f"{actual_clause}Closest real value(s): {suggested}."
+        f"{actual_clause}{found}"
     )
 
 

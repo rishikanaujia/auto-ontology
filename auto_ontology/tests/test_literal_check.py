@@ -432,3 +432,120 @@ def test_build_value_repair_error_keeps_case_duplicate_separate_from_string_sect
 
     assert "does not exist in the database" in error  # string section
     assert "silently misses those rows" in error  # case_duplicate section
+
+
+# What the curated Snowflake share stores: measures as coded variable names.
+_STOCK_VARIABLES = [
+    "pre-market_open",
+    "pre-market_open_adjusted",
+    "post-market_close",
+    "post-market_close_adjusted",
+    "all-day_high",
+    "all-day_high_adjusted",
+    "all-day_low",
+    "all-day_low_adjusted",
+    "nasdaq_volume",
+]
+
+
+def test_a_name_inside_a_stored_code_is_suggested() -> None:
+    """The agent filtered on VARIABLE = 'Close' and got nothing back. 'Close'
+    is no spelling slip of 'post-market_close' -- the two score 0.45 -- but
+    its word is in the stored code, so that code is what to suggest."""
+    connector = _ScriptedConnector([pd.DataFrame({"value": _STOCK_VARIABLES})])
+    executor = ProbeExecutor(connector=connector)
+    sql = "SELECT MAX(value) FROM stock_price_timeseries WHERE variable = 'Close'"
+
+    mismatches = find_literal_mismatches(executor, "snowflake", sql)
+
+    assert len(mismatches) == 1
+    m = mismatches[0]
+    assert m["match"] == "words"
+    assert m["suggested"] == ["post-market_close", "post-market_close_adjusted"]
+    error = build_value_repair_error(mismatches)
+    assert "containing those words: post-market_close" in error
+
+
+def test_a_spelling_slip_still_wins_over_a_word_match() -> None:
+    connector = _ScriptedConnector([pd.DataFrame({"value": _STOCK_VARIABLES})])
+    executor = ProbeExecutor(connector=connector)
+
+    mismatches = find_literal_mismatches(
+        executor, "snowflake", "SELECT 1 FROM t WHERE variable = 'nasdaq_volum'"
+    )
+
+    assert mismatches[0]["match"] == "spelling"
+    assert mismatches[0]["suggested"] == ["nasdaq_volume"]
+
+
+def test_a_literal_whose_words_appear_nowhere_is_left_alone() -> None:
+    connector = _ScriptedConnector([pd.DataFrame({"value": _STOCK_VARIABLES})])
+    executor = ProbeExecutor(connector=connector)
+
+    assert (
+        find_literal_mismatches(
+            executor, "snowflake", "SELECT 1 FROM t WHERE variable = 'Dividend'"
+        )
+        == []
+    )
+
+
+class _RecordingConnector(_ScriptedConnector):
+    def __init__(self, results: list[pd.DataFrame]) -> None:
+        super().__init__(results)
+        self.seen: list[str] = []
+
+    def execute(self, sql: str) -> pd.DataFrame:
+        self.seen.append(sql)
+        return super().execute(sql)
+
+
+def test_a_high_cardinality_code_is_found_from_its_words() -> None:
+    """FX_RATES_TIMESERIES.VARIABLE holds 26,397 pairs like 'usd_inr': far too
+    many to read whole. After the exact and case lookups miss 'USD/INR', one
+    LIKE per word finds candidates, and the word test drops 'usdx_inr', where
+    'usd' only matched inside a longer word."""
+    connector = _RecordingConnector(
+        [
+            _high_card_values(),  # too many values to judge wholesale
+            pd.DataFrame({"hit": []}),  # 'USD/INR' is not stored as written
+            pd.DataFrame({"value": []}),  # nor in another case
+            pd.DataFrame({"value": ["usd_inr", "inr_usd", "usdx_inr"]}),
+        ]
+    )
+    executor = ProbeExecutor(connector=connector)
+
+    mismatches = find_literal_mismatches(
+        executor,
+        "snowflake",
+        "SELECT value FROM fx_rates_timeseries WHERE variable = 'USD/INR'",
+        result_was_empty=True,
+    )
+
+    assert len(mismatches) == 1
+    assert mismatches[0]["match"] == "words"
+    assert mismatches[0]["suggested"] == ["inr_usd", "usd_inr"]
+    words_probe = connector.seen[-1]
+    assert "LIKE '%inr%'" in words_probe and "LIKE '%usd%'" in words_probe
+    assert "LIMIT 20" in words_probe
+
+
+def test_a_high_cardinality_case_variant_skips_the_word_probe() -> None:
+    connector = _RecordingConnector(
+        [
+            _high_card_values(),
+            pd.DataFrame({"hit": []}),
+            pd.DataFrame({"value": ["outliers"]}),
+        ]
+    )
+    executor = ProbeExecutor(connector=connector)
+
+    mismatches = find_literal_mismatches(
+        executor,
+        "postgres",
+        "SELECT * FROM badges WHERE Name = 'Outliers'",
+        result_was_empty=True,
+    )
+
+    assert mismatches[0]["match"] == "case"
+    assert executor.calls == 3  # no word probe
