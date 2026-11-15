@@ -619,32 +619,61 @@ def _system_messages_first(
     return system + rest
 
 
+# Endpoints that refused a forced tool choice, learned at run time; see
+# ``_structured_output_kwargs``.
+_TOOL_CHOICE_REFUSED: set[str] = set()
+
+_CALL_THE_TOOL = (
+    "Reply only by calling the `{}` tool, with every required field filled in. "
+    "It is the format of your answer, not an action to judge: do not reply "
+    "in prose, even to say the tool cannot help."
+)
+
+
+def _endpoint_of(llm: BaseChatModel) -> str:
+    """The base URL *llm* sends to, as far as its client exposes one."""
+    for attr in ("openai_api_base", "base_url"):
+        value = getattr(llm, attr, None)
+        if value:
+            return str(value)
+    return ""
+
+
+def _refuses_tool_choice(exc: Exception) -> bool:
+    """Whether *exc* is an endpoint rejecting the ``tool_choice`` field itself."""
+    return "tool_choice" in str(exc)
+
+
 def _structured_output_kwargs(llm: BaseChatModel) -> dict:
     """Pick the ``with_structured_output`` method for *llm*.
 
-    Anthropic/Claude models served through the OpenAI-compatible gateway (e.g.
-    ``aws/anthropic/bedrock-claude-opus-4-8``) reject the default json_schema /
-    ``response_format`` path ("output_config.format: Extra inputs are not
-    permitted"), but they support tool calling — so force ``function_calling``
-    for them. Everything else keeps langchain's default (json_schema for
-    OpenAI), which is preferred where supported.
+    Anthropic/Claude models served through an OpenAI-compatible gateway reject
+    the default json_schema / ``response_format`` path ("output_config.format:
+    Extra inputs are not permitted"), but they support tool calling — so use
+    ``function_calling`` for them. Everything else keeps langchain's default
+    (json_schema for OpenAI), which is preferred where supported.
 
-    ``tool_choice=None`` suppresses the tool-choice langchain would otherwise set.
-    Bedrock behind LiteLLM rejects the request when one is present, because the gateway
-    both maps it into ``toolConfig.toolChoice`` and forwards the original
-    ``tool_choice.type``::
+    The tool call is forced (langchain names the tool as the ``tool_choice``)
+    because an unforced Claude does not always take it: asked a question about
+    data values, it read the schema as a metadata-lookup tool, judged that it
+    could not help, and answered in prose — three times running, so the
+    information agent failed every time on that question.
+
+    Some gateways reject any ``tool_choice``. Bedrock behind LiteLLM both maps
+    it into ``toolConfig.toolChoice`` and forwards the original field::
 
         The additional field tool_choice/type conflicts with the existing field
         toolConfig.toolChoice.tool. Remove tool_choice/type and try again.
 
-    Measured against the live endpoint: every explicit value ("auto", "any",
-    "required", and langchain's default of naming the tool) hits that conflict, and only
-    omitting it succeeds. The model still calls the tool without being forced to, and
-    the caller retries if it ever answers without one.
+    Which endpoints do that is not configured anywhere: the first rejection
+    records the endpoint (``_TOOL_CHOICE_REFUSED``), and from then on its calls
+    omit the choice (``tool_choice=None``) and lean on a reminder instead.
     """
-    if _is_claude(llm):
+    if not _is_claude(llm):
+        return {}
+    if _endpoint_of(llm) in _TOOL_CHOICE_REFUSED:
         return {"method": "function_calling", "tool_choice": None}
-    return {}
+    return {"method": "function_calling"}
 
 
 def _invoke_text_once(llm: BaseChatModel, prompt: str) -> str:
@@ -818,6 +847,22 @@ def safe_invoke_with_structured_output(
                 )
                 raise
         except Exception as e:
+            forced = (
+                structured_kwargs.get("method") == "function_calling"
+                and "tool_choice" not in structured_kwargs
+            )
+            if forced and _refuses_tool_choice(e):
+                endpoint = _endpoint_of(llm)
+                _TOOL_CHOICE_REFUSED.add(endpoint)
+                structured_kwargs = _structured_output_kwargs(llm)
+                logger.warning(
+                    "%s refused a forced tool choice — calling %s without one "
+                    "from now on: %s",
+                    endpoint or "The endpoint",
+                    schema_name,
+                    str(e)[:160],
+                )
+                continue
             is_retryable = _is_retryable(e)
             if is_retryable and attempt < RETRY_MAX_ATTEMPTS - 1:
                 wait = 2 ** (attempt + 1) + random.uniform(0, 1)
@@ -846,6 +891,15 @@ def safe_invoke_with_structured_output(
                 RETRY_MAX_ATTEMPTS,
             )
             if attempt < RETRY_MAX_ATTEMPTS - 1:
+                if structured_kwargs.get("tool_choice", "unset") is None and not any(
+                    m.content == _CALL_THE_TOOL.format(schema_name)
+                    for m in current_messages
+                ):
+                    # Unforced, the model answered in prose. Say plainly that
+                    # the tool is the only way to reply.
+                    current_messages.append(
+                        SystemMessage(content=_CALL_THE_TOOL.format(schema_name))
+                    )
                 wait = 2 ** (attempt + 1) + random.uniform(0, 1)
                 time.sleep(wait)
             continue
