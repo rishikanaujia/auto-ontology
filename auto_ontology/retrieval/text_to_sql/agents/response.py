@@ -17,11 +17,34 @@ import logging
 from typing import Dict, Any
 
 from langchain_core.messages import AIMessage
+from auto_ontology.retrieval.text_to_sql.agents.empty_like_result_check import (
+    _is_empty_db_result,
+)
 from auto_ontology.retrieval.text_to_sql.base import BaseAgent
 from auto_ontology.retrieval.text_to_sql.state import AgentState
 from auto_ontology.retrieval.data_access.response_formatting import format_response
 
 logger = logging.getLogger(__name__)
+
+NO_ROWS = (
+    "**No data found.** The query ran, but no rows in the source match this "
+    "question, so there is no value to report."
+)
+
+
+def state_no_rows(explanation: str) -> str:
+    """Lead an empty result's reply with the fact that nothing was found.
+
+    The explanation is written with the SQL, before it runs, and describes what
+    the query *would* return ("returns the closing price for that day"). Shown
+    alone over an empty result, it reads as an answer that never came. The
+    repair steps before this one have already retried an empty result, so by
+    here it stands: say so first, then what was checked.
+    """
+    explanation = (explanation or "").strip()
+    if not explanation:
+        return NO_ROWS
+    return f"{NO_ROWS}\n\nWhat was checked: {explanation}"
 
 
 class ResponseAgent(BaseAgent):
@@ -65,6 +88,10 @@ class ResponseAgent(BaseAgent):
             for item in candidates_with_entities
         ]
 
+        sql_response_from_db = path_state.get("sql_response_from_db")
+        if _is_empty_db_result(sql_response_from_db):
+            response_explanation = state_no_rows(response_explanation)
+
         formatted_response = format_response(
             candidates=candidates,
             response=response_explanation,
@@ -72,7 +99,6 @@ class ResponseAgent(BaseAgent):
 
         # --- final dict assembly ---
         sql_columns = path_state.get("sql_columns", [])
-        sql_response_from_db = path_state.get("sql_response_from_db")
 
         response = {
             "response": formatted_response,
