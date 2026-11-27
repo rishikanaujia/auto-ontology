@@ -353,6 +353,25 @@ def test_prompt_defines_taxonomy_fallback_and_evidence_example() -> None:
     assert '"Calculate revenue for 2026" is calculation' in prompt
 
 
+def test_prompt_classifies_plain_lookups_as_calculation() -> None:
+    """A lookup needs no arithmetic, and still has to reach the SQL route.
+
+    "What is the population of Texas?" was classified as information — a
+    question about what the dataset contains — and answered from metadata
+    without a query ever being run.
+    """
+    prompt = create_question_intent_prompt(
+        "What was the unemployment rate in 2023?", prediction_override=False
+    )
+
+    assert "any request answered from the rows stored in the data" in prompt
+    assert "look up a\n  value or record" in prompt
+    assert "No arithmetic is needed for a request to be calculation" in prompt
+    assert '"What\n  is the population of Texas?"' in prompt
+    assert "not about the\n  data stored in it" in prompt
+    assert "without\n  reading any rows" in prompt
+
+
 def test_calculation_only_skips_type_selection_but_keeps_subtype_and_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

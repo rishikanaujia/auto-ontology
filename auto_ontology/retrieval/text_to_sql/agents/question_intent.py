@@ -350,16 +350,22 @@ def create_question_intent_prompt(
         if calculation_only
         else """
 ## Question types
-- information: asks about catalog or semantic metadata, including what a dataset,
-  table, or column means, contains, or connects to, and how an existing measure is
-  defined or calculated. "How is revenue calculated/defined?" is information because
-  it asks for the stored definition rather than requesting a result.
+- information: asks about the catalog or semantic metadata itself, not about the
+  data stored in it: what a dataset, table, or column means, which tables or columns
+  exist or connect to each other, and how an existing measure is defined or
+  calculated. The answer is a description or definition that can be given without
+  reading any rows. "How is revenue calculated/defined?" is information because it
+  asks for the stored definition rather than requesting a result.
 - prediction: asks to predict, forecast, estimate, project, or assess the likelihood
   of a future or currently unknown outcome. A query about existing historical rows
   is not prediction merely because it contains a date.
-- calculation: asks the data system to match/filter, rank, compare, count, aggregate,
-  compute, or interpret values. "Calculate revenue for 2026" is calculation because
-  it requests a derived value. If the type is uncertain, choose calculation.
+- calculation: any request answered from the rows stored in the data: look up a
+  value or record, list or filter rows, rank, compare, count, aggregate, compute, or
+  interpret values. No arithmetic is needed for a request to be calculation: "What
+  is the population of Texas?", "When was order 4200 placed?" and "Which airports
+  are in Texas?" are calculation because each asks for stored values, which takes a
+  query. "Calculate revenue for 2026" is calculation because it requests a derived
+  value. If the type is uncertain, choose calculation.
 """
     )
 
