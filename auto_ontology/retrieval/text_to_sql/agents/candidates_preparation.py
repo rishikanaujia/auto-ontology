@@ -68,11 +68,16 @@ from auto_ontology.retrieval.text_to_sql.prompts import (
 from auto_ontology.retrieval.text_to_sql.state import (
     AgentState,
     get_question_for_processing,
+    get_standalone_question,
     rules_to_text,
 )
 from auto_ontology.retrieval.text_to_sql.value_anchors import (
     anchor_tables_missing_from_scope,
     split_schema_named_anchors,
+)
+from auto_ontology.retrieval.text_to_sql.value_index import (
+    find_indexed_value_anchors,
+    merge_value_anchors,
 )
 from auto_ontology.utils.llm_invoke import invoke_with_structured_output
 
@@ -732,6 +737,26 @@ class CandidatePreparationAgent(BaseAgent):
             len(relevant_tables),
             [_qualified_name(t) for t in relevant_tables],
         )
+
+        # --- 5d. Look the question up in the stored values of these tables ---
+        # Only now is the set of tables final, and the lookup is scoped to it:
+        # a value stored in a table that cannot be referenced is no use to the
+        # SQL. The question as asked is searched, not the retrieval-oriented
+        # rewrite, which can respell the very literal being looked for.
+        indexed_anchors = find_indexed_value_anchors(
+            get_standalone_question(state), relevant_tables
+        )
+        if indexed_anchors:
+            self.logger.info(
+                "Found %d stored value(s) named in the question: %s",
+                len(indexed_anchors),
+                [
+                    f"{a['phrase']!r} -> {a['tbl']}.{a['col']} "
+                    f"{'=' if a['kind'] == 'value' else '~'} {a['stored_value']!r}"
+                    for a in indexed_anchors
+                ],
+            )
+            incoming_anchors = merge_value_anchors(incoming_anchors, indexed_anchors)
 
         # --- 6. Drop value anchors that name schema rather than data ---
         # Anchors were matched against stored values without the schema, so a

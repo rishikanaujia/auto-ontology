@@ -22,6 +22,7 @@ import pandas as pd
 from auto_ontology.connectors import get_connectors
 from auto_ontology.connectors.db_errors import is_infrastructure_error
 from auto_ontology.dal.attributes import merge_column_attribute
+from auto_ontology.dal.column_values import store_column_values
 from auto_ontology.dal.datasources import (
     mark_table_as_junction,
     store_column_date_formats,
@@ -72,6 +73,10 @@ _EXCLUDED_SAMPLE_TYPES = ("date", "time", "timestamp", "datetime", "uuid")
 _LOW_CARDINALITY_MAX = 25
 # Declared data-type substrings treated as free/categorical text.
 _TEXT_SAMPLE_TYPES = ("char", "text", "string", "clob", "enum")
+# Stored values longer than this are not indexed for lookup. A question names a
+# country, a status or a product line; text past this length is prose, which no
+# question quotes whole.
+_MAX_INDEXED_VALUE_LEN = 100
 # JSONB nested-key names that mark a sibling value as unit-qualified (e.g.
 # {"value": 45000, "unit": "annual"}). When a container has one of these,
 # every other key in that container is annotated with the unit key's path so
@@ -359,6 +364,86 @@ def _keep_persisted_sample(value: Any) -> bool:
     return len(_sample_key(value)) <= _MAX_SAMPLE_VALUE_LEN
 
 
+def _lookup_values(
+    df: pd.DataFrame, type_by_column: dict[str, str | None]
+) -> dict[str, list[str]]:
+    """Every distinct value of each text column, when *df* is the whole table.
+
+    A sample that came back under the row cap is not a sample: it holds every
+    row, so the values in it are all the values there are. That is the case for
+    the small reference tables a question's filter values usually live in, and
+    it costs no query beyond the one profiling already ran.
+
+    Returns ``{}`` for a table that filled the cap, where the values seen are
+    only the ones the first rows happened to hold. Unique columns are kept, as
+    they are not for sample values: in a reference table the name column *is*
+    unique, and it is the one questions name.
+    """
+    if len(df) >= _PROFILING_SAMPLE_LIMIT:
+        return {}
+    values: dict[str, list[str]] = {}
+    for column in df.columns:
+        name = str(column)
+        if not _is_text_sample_type(type_by_column.get(name)):
+            continue
+        distinct = dict.fromkeys(
+            value
+            for value in df[column].dropna().tolist()
+            if isinstance(value, str)
+            and value.strip()
+            and len(value) <= _MAX_INDEXED_VALUE_LEN
+        )
+        if distinct:
+            values[name] = list(distinct)
+    return values
+
+
+def _store_lookup_values(table: dict[str, Any], values: dict[str, list[str]]) -> None:
+    """Persist a table's lookup values without letting a failure stop profiling.
+
+    The values improve how a later question is answered; the rest of profiling
+    is what compilation itself depends on.
+    """
+    try:
+        store_column_values(table["id"], values)
+    except Exception:
+        logger.warning(
+            "[%s] storing lookup values failed — skipping",
+            table.get("name"),
+            exc_info=True,
+        )
+
+
+def refresh_lookup_values(
+    table: dict[str, Any], columns: list[dict[str, Any]], connector: "SQLDatabase"
+) -> int | None:
+    """Re-read one table and replace its stored lookup values.
+
+    The lookup-value half of :func:`calculate_columns_profiling` on its own,
+    for catalogs compiled before the values were kept: it runs the same bounded
+    sample and touches nothing else, so sample values, embeddings and terms
+    stay as compilation left them.
+
+    Returns how many values were stored — 0 for a table too large to read in
+    full — or ``None`` when the table could not be read, in which case what was
+    stored before is left alone.
+    """
+    qualified = connector.qualify(table.get("schema_name"), table["name"])
+    try:
+        df = _execute_capped(
+            connector, f"SELECT * FROM {qualified} LIMIT {_PROFILING_SAMPLE_LIMIT}"
+        )
+    except Exception:
+        logger.warning("[%s] lookup value query failed", table["name"], exc_info=True)
+        return None
+    if df is None:
+        return None
+    type_by_column = {
+        col.get("name"): col.get("data_type") for col in columns if col.get("name")
+    }
+    return store_column_values(table["id"], _lookup_values(df, type_by_column))
+
+
 def _distinct_values_if_low_cardinality(
     connector: "SQLDatabase",
     qualified: str,
@@ -471,11 +556,15 @@ def calculate_columns_profiling(
     _sampling_breaker.record_success(connector)
 
     if df is None or df.empty:
+        if df is not None:
+            # An empty table stores nothing, including what it stored before.
+            _store_lookup_values(table, {})
         return {}
 
     type_by_column = {
         col.get("name"): col.get("data_type") for col in columns if col.get("name")
     }
+    _store_lookup_values(table, _lookup_values(df, type_by_column))
 
     profiling: dict[str, dict[str, Any]] = {}
     sample_values: dict[str, list] = {}

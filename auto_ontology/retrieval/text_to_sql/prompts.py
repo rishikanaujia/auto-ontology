@@ -785,11 +785,20 @@ def format_value_anchors_section(value_anchors: list[dict] | None) -> str:
         )
         # Two different facts, and conflating them invites an equality filter
         # on a value that only contains the phrase.
-        claim = (
-            f"= '{value}'{count}"
-            if kind != "contains"
-            else f"contains it inside values such as '{value}' (no value equals the phrase)"
-        )
+        if kind == "contains":
+            claim = (
+                f"contains it inside values such as '{value}' "
+                "(no value equals the phrase)"
+            )
+        elif kind == "similar":
+            # Not a lookup of the phrase but a near miss on it, and said so:
+            # the stored value is the nearest thing this column holds.
+            claim = (
+                f"stores no value equal to the phrase; the closest it stores "
+                f"is '{value}'"
+            )
+        else:
+            claim = f"= '{value}'{count}"
         # Supplied only where the phrase matched several columns of one table.
         # There the row counts say nothing about which column the question
         # means, and the documented name often says it outright: 'MailCity' is
@@ -830,7 +839,10 @@ def format_value_anchors_section(value_anchors: list[dict] | None) -> str:
         "question's wording or a column's name. A line reading = '...' supports "
         "an equality filter on that spelling; a line saying the column merely "
         "contains the phrase does not — match such a column with LIKE, or not "
-        "at all if the question means an exact category. A phrase listed under several "
+        "at all if the question means an exact category. A line naming the "
+        "closest stored value is a near miss on the question's wording: filter "
+        "on that stored value if it is what the question means, and never on "
+        "the phrase itself. A phrase listed under several "
         "columns is genuinely ambiguous — decide which column the question is "
         "asking about from its wording and the column's role in the schema, "
         "not from the order listed. Where such a column is "

@@ -45,6 +45,7 @@ from auto_ontology.retrieval.text_to_sql.numeric_types import SQL_CORRECTION_ERR
 from auto_ontology.retrieval.text_to_sql.prompts import (
     format_authoritative_evidence,
     format_dual_question_block,
+    format_value_anchors_section,
 )
 from auto_ontology.retrieval.text_to_sql.state import (
     AgentState,
@@ -774,6 +775,12 @@ class SQLReconstructionAgent(BaseAgent):
             prompt_messages.append(
                 SystemMessage(content=format_authoritative_evidence(evidence))
             )
+        # The first attempt read these, and a rewrite needs them as much: the
+        # errors that bring a query here are often a filter value spelled the
+        # way the question spells it.
+        value_anchors_section = format_value_anchors_section(state.get("value_anchors"))
+        if value_anchors_section:
+            prompt_messages.append(SystemMessage(content=value_anchors_section))
         prompt_messages.append(HumanMessage(content=error_prompt))
 
         response = invoke_with_structured_output(
