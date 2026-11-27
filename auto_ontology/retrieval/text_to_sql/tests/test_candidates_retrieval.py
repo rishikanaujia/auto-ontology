@@ -9,10 +9,15 @@ import pytest
 from auto_ontology.retrieval.text_to_sql.agents import candidates_retrieval
 from auto_ontology.retrieval.text_to_sql.agents.candidates_retrieval import (
     CandidateRetrievalAgent,
+    _SearchHits,
     _select_candidate_database,
 )
 from auto_ontology.retrieval.text_to_sql.state import AgentState
-from auto_ontology.semantic.constants import LABEL_COLUMN_ATTRIBUTE, LABEL_SQL_ATTRIBUTE
+from auto_ontology.semantic.constants import (
+    LABEL_COLUMN_ATTRIBUTE,
+    LABEL_SQL_ATTRIBUTE,
+    LABEL_TERM,
+)
 
 
 def _hit(
@@ -57,66 +62,137 @@ def _state(
     return cast(AgentState, state)
 
 
-def test_selects_database_by_entity_coverage_before_total_hits() -> None:
-    column_hits = [
-        _hit("a-revenue", "db-a", 0.3, query_entity="revenue"),
-        _hit("a-region", "db-a", 0.4, query_entity="region"),
-        _hit("b-revenue-1", "db-b", 0.1, query_entity="revenue"),
-        _hit("b-revenue-2", "db-b", 0.1, query_entity="revenue"),
-    ]
-    custom_hits = [
-        _hit("b-custom-1", "db-b", 0.1),
-        _hit("b-custom-2", "db-b", 0.1),
-    ]
+def test_selects_database_by_match_distance_not_hit_count() -> None:
+    # db-b has more hits, but its best match for each query is further away.
+    hits_by_database = {
+        "db-a": _SearchHits(
+            column_attributes=[
+                _hit("a-revenue", "db-a", 0.3, query_entity="revenue"),
+                _hit("a-region", "db-a", 0.4, query_entity="region"),
+            ],
+            sql_attributes=[_hit("a-sql", "db-a", 0.5)],
+        ),
+        "db-b": _SearchHits(
+            column_attributes=[
+                _hit("b-revenue-1", "db-b", 0.6, query_entity="revenue"),
+                _hit("b-revenue-2", "db-b", 0.7, query_entity="revenue"),
+                _hit("b-region-1", "db-b", 0.6, query_entity="region"),
+                _hit("b-region-2", "db-b", 0.7, query_entity="region"),
+            ],
+            custom_analyses=[_hit("b-custom", "db-b", 0.6)],
+            sql_attributes=[_hit("b-sql", "db-b", 0.7)],
+        ),
+    }
 
-    selected, _ = _select_candidate_database(column_hits, custom_hits, [])
+    selected, distances = _select_candidate_database(
+        hits_by_database, ["revenue", "region"]
+    )
+
+    assert selected == "db-a"
+    assert distances == pytest.approx({"db-a": 1.2, "db-b": 1.8})
+
+
+def test_one_strong_match_outweighs_several_narrow_wins() -> None:
+    # The shape of the misrouted TPCH question: the large database edges the
+    # small one on three generic entities, the small one owns the specific one
+    # and the whole-question match.
+    hits_by_database = {
+        "large": _SearchHits(
+            column_attributes=[
+                _hit("l-order", "large", 0.63, query_entity="order"),
+                _hit("l-date", "large", 0.70, query_entity="order date"),
+                _hit("l-revenue", "large", 0.72, query_entity="revenue"),
+                _hit("l-region", "large", 0.59, query_entity="region"),
+            ],
+            sql_attributes=[_hit("l-sql", "large", 0.76)],
+        ),
+        "small": _SearchHits(
+            column_attributes=[
+                _hit("s-order", "small", 0.65, query_entity="order"),
+                _hit("s-date", "small", 0.43, query_entity="order date"),
+                _hit("s-revenue", "small", 0.89, query_entity="revenue"),
+                _hit("s-region", "small", 0.63, query_entity="region"),
+            ],
+            sql_attributes=[_hit("s-sql", "small", 0.62)],
+        ),
+    }
+
+    selected, _ = _select_candidate_database(
+        hits_by_database, ["order", "order date", "revenue", "region"]
+    )
+
+    assert selected == "small"
+
+
+def test_query_without_a_hit_is_charged_the_missing_distance() -> None:
+    hits_by_database = {
+        # Close on revenue, nothing at all for region or the whole question.
+        "db-a": _SearchHits(
+            column_attributes=[_hit("a-revenue", "db-a", 0.1, query_entity="revenue")]
+        ),
+        "db-b": _SearchHits(
+            column_attributes=[
+                _hit("b-revenue", "db-b", 0.5, query_entity="revenue"),
+                _hit("b-region", "db-b", 0.5, query_entity="region"),
+            ],
+            sql_attributes=[_hit("b-sql", "db-b", 0.5)],
+        ),
+    }
+
+    selected, distances = _select_candidate_database(
+        hits_by_database, ["revenue", "region"]
+    )
+
+    assert selected == "db-b"
+    assert distances == pytest.approx({"db-a": 2.1, "db-b": 1.5})
+
+
+def test_evidence_hits_count_as_their_own_query() -> None:
+    evidence = "Revenue is extended price times one minus discount."
+    hits_by_database = {
+        "db-a": _SearchHits(
+            column_attributes=[
+                _hit("a-revenue", "db-a", 0.5, query_entity="revenue"),
+                {**_hit("a-evidence", "db-a", 0.2), "query_evidence": evidence},
+            ]
+        ),
+        "db-b": _SearchHits(
+            column_attributes=[
+                _hit("b-revenue", "db-b", 0.4, query_entity="revenue"),
+                {**_hit("b-evidence", "db-b", 0.8), "query_evidence": evidence},
+            ]
+        ),
+    }
+
+    selected, _ = _select_candidate_database(hits_by_database, ["revenue", evidence])
 
     assert selected == "db-a"
 
 
-@pytest.mark.parametrize(
-    ("column_hits", "custom_hits", "expected"),
-    [
-        (
-            [
-                _hit("a", "db-a", 0.3, query_entity="revenue"),
-                _hit("b", "db-b", 0.3, query_entity="revenue"),
-            ],
-            [_hit("b-custom", "db-b", 0.9)],
-            "db-b",
-        ),
-        (
-            [
-                _hit("a", "db-a", 0.2, query_entity="revenue"),
-                _hit("b", "db-b", 0.4, query_entity="revenue"),
-            ],
-            [],
-            "db-a",
-        ),
-        (
-            [
-                _hit("a", "db-a", 0.2, query_entity="revenue"),
-                _hit("b", "db-b", 0.2, query_entity="revenue"),
-            ],
-            [],
-            "db-a",
-        ),
-    ],
-)
-def test_database_selection_ties_are_deterministic(
-    column_hits: list[dict],
-    custom_hits: list[dict],
-    expected: str,
-) -> None:
-    selected, _ = _select_candidate_database(column_hits, custom_hits, [])
+def test_database_selection_ties_go_to_the_name() -> None:
+    hits_by_database = {
+        name: _SearchHits(
+            column_attributes=[_hit(name, name, 0.2, query_entity="revenue")]
+        )
+        for name in ("db-b", "db-a")
+    }
 
-    assert selected == expected
+    selected, _ = _select_candidate_database(hits_by_database, ["revenue"])
+
+    assert selected == "db-a"
 
 
-def test_unscoped_retrieval_filters_database_and_backfills_entities(
+def test_no_candidate_databases_selects_nothing() -> None:
+    assert _select_candidate_database({}, ["revenue"]) == (None, {})
+
+
+def test_unscoped_retrieval_rescopes_every_search_to_the_closest_database(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[str, str, str | None]] = []
+    # Closest hit per database for a search scoped to it. db-b outranks db-a on
+    # every unscoped search, by a hair; db-a is the only one with a customer.
+    scoped_scores = {"db-a": 0.2, "db-b": 0.19}
 
     def fake_search(
         _retriever: object,
@@ -126,32 +202,26 @@ def test_unscoped_retrieval_filters_database_and_backfills_entities(
         database_name: str | None = None,
     ) -> list[dict]:
         calls.append((entity, label, database_name))
-        if database_name == "db-a":
-            assert label == LABEL_COLUMN_ATTRIBUTE
-            return [_hit(f"a-{entity}", "db-a", 0.1)]
-        if label == LABEL_COLUMN_ATTRIBUTE:
-            initial_hits = {
-                "revenue": [
-                    _hit("a-revenue", "db-a", 0.2),
-                    _hit("b-revenue", "db-b", 0.1),
-                    _hit("missing-db", None, 0.01),
-                ],
-                "region": [
-                    _hit("a-region", "db-a", 0.2),
-                    _hit("b-region", "db-b", 0.1),
-                ],
-                "customer": [_hit("missing-customer-db", None, 0.1)],
-            }
-            return initial_hits[entity]
-        if label == LABEL_SQL_ATTRIBUTE:
+        if label == LABEL_TERM:
+            return [_hit(f"{database_name}-term", database_name, 0.3)]
+        if database_name is None:
+            # The unscoped pass: db-b takes the slots, and customer only turns
+            # up a hit that names no database.
+            if entity == "customer":
+                return [_hit("missing-customer-db", None, 0.1)]
             return [
-                _hit("a-sql", "db-a", 0.2),
-                _hit("b-sql", "db-b", 0.1),
+                _hit(f"db-b-{label}-{entity}", "db-b", scoped_scores["db-b"]),
+                _hit(f"db-a-{label}-{entity}", "db-a", scoped_scores["db-a"]),
+                _hit("missing-db", None, 0.01),
             ]
+        if entity == "customer":
+            score = 0.2 if database_name == "db-a" else 0.9
+        else:
+            score = scoped_scores[database_name]
         return [
-            _hit("a-custom", "db-a", 0.2),
-            _hit("a-custom-2", "db-a", 0.3),
-            _hit("b-custom", "db-b", 0.1),
+            _hit(f"{database_name}-{label}-{entity}", database_name, score),
+            # A stray row from elsewhere must not survive the scoping.
+            _hit("stray", "db-other", 0.01),
         ]
 
     filtered_inputs: dict[str, list[dict]] = {}
@@ -170,11 +240,12 @@ def test_unscoped_retrieval_filters_database_and_backfills_entities(
     monkeypatch.setattr(candidates_retrieval, "_llm_filter_both", fake_filter)
     monkeypatch.setattr(candidates_retrieval, "custom_analysis_exists", lambda *_: True)
 
-    result = CandidateRetrievalAgent().execute(
-        _state(["revenue", "region", "customer"])
-    )
+    state = _state(["revenue", "region", "customer"])
+    state["path_state"]["subject"] = "revenue"
+    result = CandidateRetrievalAgent().execute(state)
     path_state = result["path_state"]
 
+    # db-b: 0.19 + 0.19 + 0.9 + 0.19 = 1.47; db-a: 0.2 * 4 = 0.8.
     assert path_state["target_db"] == "db-a"
     for key in (
         "retrieved_column_attributes",
@@ -182,22 +253,59 @@ def test_unscoped_retrieval_filters_database_and_backfills_entities(
         "retrieved_sql_attributes",
     ):
         assert {hit["database_name"] for hit in path_state[key]} == {"db-a"}
-
-    assert filtered_inputs["custom"] == [
-        _hit("a-custom", "db-a", 0.2),
-        _hit("a-custom-2", "db-a", 0.3),
+    assert [hit["id"] for hit in filtered_inputs["sql"]] == [
+        f"db-a-{LABEL_SQL_ATTRIBUTE}-question"
     ]
-    assert filtered_inputs["sql"] == [_hit("a-sql", "db-a", 0.2)]
-    assert ("customer", LABEL_COLUMN_ATTRIBUTE, "db-a") in calls
-    assert not any(
-        entity in {"revenue", "region"} and database_name == "db-a"
-        for entity, label, database_name in calls
-        if label == LABEL_COLUMN_ATTRIBUTE
-    )
+    assert len(filtered_inputs["custom"]) == 1
+
+    # Every entity was searched again inside each candidate database, so the
+    # one the unscoped pass missed is covered without a separate backfill.
+    for database_name in ("db-a", "db-b"):
+        for entity in ("revenue", "region", "customer"):
+            assert (entity, LABEL_COLUMN_ATTRIBUTE, database_name) in calls
+    assert not any(database_name == "db-other" for _, _, database_name in calls)
 
     column_by_id = {hit["id"]: hit for hit in path_state["retrieved_column_attributes"]}
-    assert column_by_id["a-customer"]["query_entities"] == ["customer"]
+    assert column_by_id[f"db-a-{LABEL_COLUMN_ATTRIBUTE}-customer"][
+        "query_entities"
+    ] == ["customer"]
     assert "missing-db" not in column_by_id
+    assert "stray" not in column_by_id
+    # The subject Term comes from the selected database, not the unscoped pass.
+    assert path_state["retrieved_subject_term"]["id"] == "db-a-term"
+
+
+def test_unscoped_retrieval_without_database_hits_drops_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str | None] = []
+
+    def fake_search(
+        _retriever: object,
+        _entity: str,
+        _label: str,
+        _k: int,
+        database_name: str | None = None,
+    ) -> list[dict]:
+        calls.append(database_name)
+        return [_hit("missing-db", None, 0.1)]
+
+    monkeypatch.setattr(candidates_retrieval, "_search_by_label", fake_search)
+    monkeypatch.setattr(
+        candidates_retrieval,
+        "_llm_filter_both",
+        lambda _llm, _question, custom, sql: (custom, sql),
+    )
+    monkeypatch.setattr(
+        candidates_retrieval, "custom_analysis_exists", lambda *_: False
+    )
+
+    path_state = CandidateRetrievalAgent().execute(_state(["revenue"]))["path_state"]
+
+    assert path_state["retrieved_column_attributes"] == []
+    assert path_state["retrieved_sql_attributes"] == []
+    assert "target_db" not in path_state
+    assert set(calls) == {None}
 
 
 def test_all_bridge_sourced_true_when_every_hit_is_bridge() -> None:

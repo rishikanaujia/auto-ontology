@@ -21,6 +21,7 @@ import logging
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from typing import Any, Dict
 
 from langchain_core.messages import SystemMessage
@@ -132,65 +133,91 @@ def _score(hit: dict) -> float:
     return float(score) if score is not None else float("inf")
 
 
-def _select_candidate_database(
-    column_hits: list[dict],
-    custom_hits: list[dict],
-    sql_attribute_hits: list[dict],
-) -> tuple[str | None, dict[str, dict[str, Any]]]:
-    """Select the database that covers the most searched entities.
+# What a database is charged for a query it has no hit for at all. Cosine
+# distance between unrelated texts sits around 0.9-1.0 here, so a missing hit
+# costs about as much as an irrelevant one.
+_MISSING_DISTANCE = 1.0
 
-    Databases are ranked by distinct ColumnAttribute ``query_entity`` coverage,
-    then total hits across all candidate types, aggregate semantic distance,
-    and finally database name for deterministic ties.
+
+@dataclass
+class _SearchHits:
+    """The raw hits of one retrieval pass, by candidate type."""
+
+    column_attributes: list[dict] = field(default_factory=list)
+    custom_analyses: list[dict] = field(default_factory=list)
+    sql_attributes: list[dict] = field(default_factory=list)
+    subject_terms: list[dict] = field(default_factory=list)
+
+    def database_names(self) -> set[str]:
+        """Databases named by any column, custom-analysis or SQL-attribute hit."""
+        hits = [*self.column_attributes, *self.custom_analyses, *self.sql_attributes]
+        return {name for hit in hits if (name := _database_name(hit)) is not None}
+
+    def scoped_to(self, database_name: str) -> "_SearchHits":
+        """Drop the candidate hits that belong to another (or no) database."""
+        return _SearchHits(
+            column_attributes=_filter_hits_to_database(
+                self.column_attributes, database_name
+            ),
+            custom_analyses=_filter_hits_to_database(
+                self.custom_analyses, database_name
+            ),
+            sql_attributes=_filter_hits_to_database(self.sql_attributes, database_name),
+            subject_terms=self.subject_terms,
+        )
+
+
+def _column_query(hit: dict) -> str:
+    """The entity (or evidence text) whose search returned this column hit."""
+    return str(hit.get("query_entity") or hit.get("query_evidence") or "").strip()
+
+
+def _best_distance(hits: list[dict]) -> float:
+    """Distance of the closest hit, or the missing-hit charge when there is none."""
+    best = min((_score(hit) for hit in hits), default=_MISSING_DISTANCE)
+    return _MISSING_DISTANCE if best == float("inf") else best
+
+
+def _database_distance(hits: _SearchHits, column_queries: list[str]) -> float:
+    """How far one database's own best matches are from the question.
+
+    The sum of the closest ColumnAttribute distance for each of
+    *column_queries*, plus the closest whole-question match (SqlAttribute or
+    CustomAnalysis). Lower is better.
     """
-    stats: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {"entities": set(), "hit_count": 0, "score_total": 0.0}
-    )
+    by_query: dict[str, list[dict]] = defaultdict(list)
+    for hit in hits.column_attributes:
+        by_query[_column_query(hit)].append(hit)
+    return sum(
+        _best_distance(by_query.get(query, [])) for query in column_queries
+    ) + _best_distance([*hits.custom_analyses, *hits.sql_attributes])
 
-    for hit in column_hits:
-        database_name = _database_name(hit)
-        if database_name is None:
-            continue
-        entity = str(hit.get("query_entity") or "").strip()
-        if entity:
-            stats[database_name]["entities"].add(entity)
-        stats[database_name]["hit_count"] += 1
-        stats[database_name]["score_total"] += _score(hit)
 
-    for hit in [*custom_hits, *sql_attribute_hits]:
-        database_name = _database_name(hit)
-        if database_name is None:
-            continue
-        stats[database_name]["hit_count"] += 1
-        stats[database_name]["score_total"] += _score(hit)
+def _select_candidate_database(
+    hits_by_database: dict[str, _SearchHits],
+    column_queries: list[str],
+) -> tuple[str | None, dict[str, float]]:
+    """Select the database whose own best matches sit closest to the question.
 
-    if not stats:
+    *hits_by_database* holds, per database, the hits of a search scoped to that
+    database, so every database is judged on its own best match for each query.
+    Ranking the hits of one search across all databases instead lets the
+    database with the most rows take the few top slots on near-ties, whatever
+    the quality of the match. Ties go to the database name, for determinism.
+    """
+    distances = {
+        database_name: _database_distance(hits, column_queries)
+        for database_name, hits in hits_by_database.items()
+    }
+    if not distances:
         return None, {}
-
-    selected_database = min(
-        stats,
-        key=lambda database_name: (
-            -len(stats[database_name]["entities"]),
-            -stats[database_name]["hit_count"],
-            stats[database_name]["score_total"],
-            database_name,
-        ),
-    )
-    return selected_database, dict(stats)
+    selected = min(distances, key=lambda name: (distances[name], name))
+    return selected, distances
 
 
 def _filter_hits_to_database(hits: list[dict], database_name: str) -> list[dict]:
     """Keep only semantic hits belonging to *database_name*."""
     return [hit for hit in hits if _database_name(hit) == database_name]
-
-
-def _covered_entities(column_hits: list[dict]) -> set[str]:
-    """Return entities represented by the retained ColumnAttribute hits."""
-    return {
-        str(hit.get("query_entity")).strip()
-        for hit in column_hits
-        if str(hit.get("query_entity") or "").strip()
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +480,73 @@ class CandidateRetrievalAgent(BaseAgent):
             return False
         return True
 
+    def _search(
+        self,
+        semantic_retriever: object,
+        question: str,
+        entities: list[str],
+        evidence: str,
+        subject: str,
+        database_name: str | None,
+    ) -> _SearchHits:
+        """Run every candidate search once, scoped to *database_name* if given."""
+        has_custom = custom_analysis_exists(database_name)
+        if not has_custom:
+            self.logger.info(
+                "No CustomAnalysis nodes found for database %r — skipping VDB search",
+                database_name,
+            )
+
+        search_tasks: list[tuple[str, tuple[str, str, int]]] = [
+            *(
+                [("custom", (question, Labels.CUSTOM_ANALYSIS, 3))]
+                if has_custom
+                else []
+            ),
+            ("sql_attr", (question, LABEL_SQL_ATTRIBUTE, 3)),
+            *(
+                [("evidence_col_attr", (evidence, LABEL_COLUMN_ATTRIBUTE, 3))]
+                if evidence
+                else []
+            ),
+            *[
+                (f"col_attr:{entity}", (entity, LABEL_COLUMN_ATTRIBUTE, 2))
+                for entity in entities
+            ],
+            *([("subject_term", (subject, LABEL_TERM, 1))] if subject else []),
+        ]
+
+        hits = _SearchHits()
+        with ThreadPoolExecutor(max_workers=len(search_tasks) or 1) as pool:
+            futures = {
+                pool.submit(
+                    _search_by_label, semantic_retriever, *args, database_name
+                ): key
+                for key, args in search_tasks
+            }
+            for future in as_completed(futures):
+                key = futures[future]
+                result = future.result()
+                if key == "custom":
+                    hits.custom_analyses = result
+                elif key == "sql_attr":
+                    hits.sql_attributes = result
+                elif key == "subject_term":
+                    hits.subject_terms = result
+                elif key == "evidence_col_attr":
+                    for hit in result:
+                        tagged = dict(hit)
+                        tagged["query_evidence"] = evidence
+                        hits.column_attributes.append(tagged)
+                else:
+                    # key is "col_attr:{entity}" — tag each hit for coverage.
+                    entity = key.split(":", 1)[1]
+                    for hit in result:
+                        tagged = dict(hit)
+                        tagged["query_entity"] = entity
+                        hits.column_attributes.append(tagged)
+        return hits
+
     def execute(self, state: AgentState) -> Dict[str, Any]:
         path_state = state.get("path_state", {})
         question = get_question_for_processing(state)
@@ -478,208 +572,58 @@ class CandidateRetrievalAgent(BaseAgent):
             else ""
         )
 
-        all_col_attr_hits: list[dict] = []
-        all_custom_hits: list[dict] = []
-        all_sql_attr_hits: list[dict] = []
-        subject_term_hits: list[dict] = []
-
+        hits = _SearchHits()
         if semantic_retriever is not None:
-            clean_entities = entities
-
-            has_custom = custom_analysis_exists(target_db)
-            if not has_custom:
-                self.logger.info(
-                    "No CustomAnalysis nodes found for database %r — skipping VDB search",
-                    target_db,
-                )
-
-            search_tasks: list[tuple[str, Any]] = [
-                *(
-                    [
-                        (
-                            "custom",
-                            (
-                                semantic_retriever,
-                                question,
-                                Labels.CUSTOM_ANALYSIS,
-                                3,
-                                target_db,
-                            ),
-                        )
-                    ]
-                    if has_custom
-                    else []
-                ),
-                (
-                    "sql_attr",
-                    (
-                        semantic_retriever,
-                        question,
-                        LABEL_SQL_ATTRIBUTE,
-                        3,
-                        target_db,
-                    ),
-                ),
-                *(
-                    [
-                        (
-                            "evidence_col_attr",
-                            (
-                                semantic_retriever,
-                                evidence,
-                                LABEL_COLUMN_ATTRIBUTE,
-                                3,
-                                target_db,
-                            ),
-                        )
-                    ]
-                    if evidence
-                    else []
-                ),
-                *[
-                    (
-                        f"col_attr:{entity}",
-                        (
-                            semantic_retriever,
-                            entity,
-                            LABEL_COLUMN_ATTRIBUTE,
-                            2,
-                            target_db,
-                        ),
-                    )
-                    for entity in clean_entities
-                ],
-            ]
-            if subject:
-                search_tasks.append(
-                    (
-                        "subject_term",
-                        (
-                            semantic_retriever,
-                            subject,
-                            LABEL_TERM,
-                            1,
-                            target_db,
-                        ),
-                    )
-                )
-
-            with ThreadPoolExecutor(max_workers=len(search_tasks) or 1) as pool:
-                futures = {
-                    pool.submit(_search_by_label, *args): key
-                    for key, args in search_tasks
-                }
-                for future in as_completed(futures):
-                    key = futures[future]
-                    result = future.result()
-                    if key == "custom":
-                        all_custom_hits = result
-                    elif key == "sql_attr":
-                        all_sql_attr_hits = result
-                    elif key == "subject_term":
-                        subject_term_hits = result
-                    elif key == "evidence_col_attr":
-                        for hit in result:
-                            tagged = dict(hit)
-                            tagged["query_evidence"] = evidence
-                            all_col_attr_hits.append(tagged)
-                    else:
-                        # key is "col_attr:{entity}" — tag each hit for coverage.
-                        entity = key.split(":", 1)[1]
-                        for hit in result:
-                            tagged = dict(hit)
-                            tagged["query_entity"] = entity
-                            all_col_attr_hits.append(tagged)
-
+            hits = self._search(
+                semantic_retriever, question, entities, evidence, subject, target_db
+            )
             if target_db is None:
-                selected_database, database_stats = _select_candidate_database(
-                    all_col_attr_hits,
-                    all_custom_hits,
-                    all_sql_attr_hits,
-                )
-                if selected_database is None:
+                candidates = sorted(hits.database_names())
+                if not candidates:
                     self.logger.warning(
                         "No database-scoped semantic hits found; dropping %d "
                         "hits without database_name",
-                        len(all_col_attr_hits)
-                        + len(all_custom_hits)
-                        + len(all_sql_attr_hits),
+                        len(hits.column_attributes)
+                        + len(hits.custom_analyses)
+                        + len(hits.sql_attributes),
                     )
-                    all_col_attr_hits = []
-                    all_custom_hits = []
-                    all_sql_attr_hits = []
+                    hits = _SearchHits(subject_terms=hits.subject_terms)
                 else:
-                    target_db = selected_database
-                    initial_hit_count = (
-                        len(all_col_attr_hits)
-                        + len(all_custom_hits)
-                        + len(all_sql_attr_hits)
-                    )
-                    selected_stats = database_stats[selected_database]
-                    self.logger.info(
-                        "Selected candidate database %r: %d entities covered, "
-                        "%d hits, aggregate score %.4f",
-                        selected_database,
-                        len(selected_stats["entities"]),
-                        selected_stats["hit_count"],
-                        selected_stats["score_total"],
-                    )
+                    # Search each candidate again on its own. The unscoped pass
+                    # only says which databases are in play; its few top slots
+                    # per query go to whichever database has the most rows.
 
-                    all_col_attr_hits = _filter_hits_to_database(
-                        all_col_attr_hits, selected_database
-                    )
-                    all_custom_hits = _filter_hits_to_database(
-                        all_custom_hits, selected_database
-                    )
-                    all_sql_attr_hits = _filter_hits_to_database(
-                        all_sql_attr_hits, selected_database
-                    )
-                    retained_hit_count = (
-                        len(all_col_attr_hits)
-                        + len(all_custom_hits)
-                        + len(all_sql_attr_hits)
-                    )
-                    self.logger.info(
-                        "Dropped %d semantic hits outside candidate database %r",
-                        initial_hit_count - retained_hit_count,
-                        selected_database,
-                    )
+                    def _search_scoped(database_name: str) -> _SearchHits:
+                        return self._search(
+                            semantic_retriever,
+                            question,
+                            entities,
+                            evidence,
+                            subject,
+                            database_name,
+                        ).scoped_to(database_name)
 
-                    covered_entities = _covered_entities(all_col_attr_hits)
-                    uncovered_entities = [
-                        entity
-                        for entity in clean_entities
-                        if entity not in covered_entities
-                    ]
-                    if uncovered_entities:
-                        self.logger.info(
-                            "Backfilling %d uncovered entities in database %r: %s",
-                            len(uncovered_entities),
-                            selected_database,
-                            uncovered_entities,
+                    with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+                        scoped = dict(
+                            zip(candidates, pool.map(_search_scoped, candidates))
                         )
-                        with ThreadPoolExecutor(
-                            max_workers=len(uncovered_entities)
-                        ) as pool:
-                            futures = {
-                                pool.submit(
-                                    _search_by_label,
-                                    semantic_retriever,
-                                    entity,
-                                    LABEL_COLUMN_ATTRIBUTE,
-                                    2,
-                                    selected_database,
-                                ): entity
-                                for entity in uncovered_entities
-                            }
-                            for future in as_completed(futures):
-                                entity = futures[future]
-                                for hit in _filter_hits_to_database(
-                                    future.result(), selected_database
-                                ):
-                                    tagged = dict(hit)
-                                    tagged["query_entity"] = entity
-                                    all_col_attr_hits.append(tagged)
+                    column_queries = list(
+                        dict.fromkeys([*entities, *([evidence] if evidence else [])])
+                    )
+                    target_db, distances = _select_candidate_database(
+                        scoped, column_queries
+                    )
+                    self.logger.info(
+                        "Selected candidate database %r; distance per candidate: %s",
+                        target_db,
+                        {name: round(d, 4) for name, d in sorted(distances.items())},
+                    )
+                    hits = scoped[target_db]
+
+        all_col_attr_hits = hits.column_attributes
+        all_custom_hits = hits.custom_analyses
+        all_sql_attr_hits = hits.sql_attributes
+        subject_term_hits = hits.subject_terms
 
         if _all_bridge_sourced(all_sql_attr_hits):
             # All hits are structural bridge-table joins — nothing to judge
