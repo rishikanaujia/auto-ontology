@@ -10,6 +10,10 @@ is a near-miss of a real value (wrong case / spelling), routes once to the
 existing reconstruction node with a targeted hint. On the common path (non-empty
 result) it is a single boolean check — no probes, no LLM call.
 
+An ungrouped aggregate that matched no rows gets the same literal check: it
+returns one row holding 0 or NULL rather than nothing, so it would otherwise
+pass as an answer. With no bad literal found, that zero stands.
+
 This is the last node before the response, so when the result is still empty and
 neither this check nor the empty-LIKE one found anything to fix, it sends the
 query back for one undiagnosed regeneration rather than returning nothing. The
@@ -29,9 +33,13 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+import sqlglot
+from sqlglot import exp
+
 from auto_ontology.retrieval.text_to_sql.agents.empty_like_result_check import (
     _get_sql_code,
     _is_empty_db_result,
+    _parse_db_rows,
 )
 from auto_ontology.retrieval.text_to_sql.base import BaseAgent
 from auto_ontology.retrieval.text_to_sql.connector_routing import (
@@ -70,6 +78,47 @@ def build_empty_result_retry_error() -> str:
     )
 
 
+def _is_zero_or_null(value: Any) -> bool:
+    """Whether *value* is what an aggregate yields over no rows: NULL or zero."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    try:
+        return float(value) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_zero_aggregate_result(sql: str, db_result: Any) -> bool:
+    """Whether an ungrouped aggregate came back with nothing to aggregate.
+
+    ``SELECT COUNT(*) ... WHERE name = 'France'`` matches no row when the column
+    stores ``'FRANCE'``, yet it still returns one row — holding 0 — so it never
+    looks empty. That single all-zero-or-NULL row is the aggregate's way of
+    saying "no rows", and is worth the same literal check as an empty result.
+
+    Grouped queries are left out: they do return zero rows when nothing
+    matches. So is a row of zeros from a query with no aggregate, which is a
+    stored value, not an absence.
+    """
+    rows = _parse_db_rows(db_result)
+    if len(rows) != 1 or not rows[0]:
+        return False
+    if not all(_is_zero_or_null(value) for value in rows[0].values()):
+        return False
+    try:
+        tree = sqlglot.parse_one(sql)
+    except Exception:  # noqa: BLE001 — an unparsable query is simply not checked
+        return False
+    if not isinstance(tree, exp.Select) or tree.args.get("group"):
+        return False
+    return any(
+        aggregate.find_ancestor(exp.Select) is tree
+        for aggregate in tree.find_all(exp.AggFunc)
+    )
+
+
 class EmptyResultValueRepairAgent(BaseAgent):
     """Repair a bad filter literal, or regenerate an empty result outright."""
 
@@ -89,10 +138,14 @@ class EmptyResultValueRepairAgent(BaseAgent):
         db_result = path_state.get("sql_response_from_db")
 
         empty = _is_empty_db_result(db_result)
+        # An ungrouped aggregate over no rows still returns one row (COUNT = 0,
+        # SUM = NULL), so it has to be recognized separately.
+        zero_aggregate = not empty and _is_zero_aggregate_result(sql_code, db_result)
 
         # Common path: query returned rows → nothing to repair, zero cost.
-        if not empty:
+        if not empty and not zero_aggregate:
             return {"decision": "valid_sql", "path_state": path_state}
+        outcome = "Empty result" if empty else "Aggregate over no rows"
 
         mismatches: list[dict[str, Any]] = []
         if path_state.get("value_repair_attempted"):
@@ -104,7 +157,7 @@ class EmptyResultValueRepairAgent(BaseAgent):
             dialect = getattr(connector, "dialect", None)
 
             with ProbeExecutor(connector) as executor:
-                # Reached only when the query came back empty, so the extra
+                # Reached only when the query matched no rows, so the extra
                 # high-cardinality literal check is warranted here (and only here).
                 mismatches = find_literal_mismatches(
                     executor, dialect, sql_code, result_was_empty=True
@@ -121,12 +174,19 @@ class EmptyResultValueRepairAgent(BaseAgent):
             # sql_reconstruction.py) so it can't be misread as missing_data.
             path_state["error_known_fixable"] = True
             self.logger.info(
-                "[%s] Empty result — routing to reconstruction to fix %d literal(s): %s",
+                "[%s] %s — routing to reconstruction to fix %d literal(s): %s",
                 path_state.get("task_id", "?"),
+                outcome,
                 len(mismatches),
                 [f"{m['table']}.{m['column']}='{m['used']}'" for m in mismatches],
             )
             return {"decision": "invalid_sql", "path_state": path_state}
+
+        if zero_aggregate:
+            # Zero is an answer in a way an empty table is not ("how many
+            # orders were late?"), so with no bad literal found it stands. The
+            # undiagnosed retry below is for results that answer nothing.
+            return {"decision": "valid_sql", "path_state": path_state}
 
         if path_state.get("empty_result_retry_attempted"):
             self.logger.info(
