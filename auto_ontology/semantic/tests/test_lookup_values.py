@@ -11,10 +11,13 @@ import pytest
 
 from auto_ontology.semantic import visit_enter
 from auto_ontology.semantic.visit_enter import (
+    _LOOKUP_VALUE_CAP,
     _MAX_INDEXED_VALUE_LEN,
     _PROFILING_SAMPLE_LIMIT,
     _lookup_values,
+    _probed_lookup_values,
     calculate_columns_profiling,
+    refresh_lookup_values,
 )
 from auto_ontology.utils.sql_identifiers import qualified_name
 
@@ -99,23 +102,192 @@ def test_profiling_stores_the_values_of_a_small_table(
     )
 
 
+def _orders(rows: int = _PROFILING_SAMPLE_LIMIT) -> pd.DataFrame:
+    """A table too large to read whole: a status, a clerk, a comment, a key."""
+    return pd.DataFrame(
+        {
+            "O_ORDERKEY": list(range(rows)),
+            "O_STATUS": ["O" if i % 2 else "F" for i in range(rows)],
+            "O_CLERK": [f"Clerk#{i:09d}" for i in range(rows)],
+            "O_COMMENT": ["x" * (_MAX_INDEXED_VALUE_LEN + 1)] * rows,
+        }
+    )
+
+
+_ORDER_TYPES: dict[str, str | None] = {
+    "O_ORDERKEY": "NUMBER(38,0)",
+    "O_STATUS": "VARCHAR(1)",
+    "O_CLERK": "VARCHAR(15)",
+    "O_COMMENT": "VARCHAR(200)",
+}
+
+
+def _warehouse(sample: pd.DataFrame, distinct: dict[str, list[object]]) -> MagicMock:
+    """A connector answering the row sample and each column's DISTINCT probe.
+
+    ``distinct`` maps a column to every value the full table holds; a probe
+    returns them up to its own LIMIT, as a warehouse would.
+    """
+    connector = _connector(sample)
+
+    def execute(sql: str, **_: object) -> pd.DataFrame:
+        if not sql.startswith("SELECT DISTINCT"):
+            return sample
+        column = sql.split('"')[1]
+        limit = int(sql.rsplit("LIMIT", 1)[1])
+        return pd.DataFrame({column: distinct[column][:limit]})
+
+    connector.execute.side_effect = execute
+    return connector
+
+
+def _probes(connector: MagicMock) -> list[str]:
+    return [
+        call.args[0].split('"')[1]
+        for call in connector.execute.call_args_list
+        if call.args[0].startswith("SELECT DISTINCT")
+    ]
+
+
+def test_large_table_stores_the_columns_within_the_value_cap() -> None:
+    clerks = [f"Clerk#{i:09d}" for i in range(_LOOKUP_VALUE_CAP)]
+    connector = _warehouse(_orders(), {"O_STATUS": ["O", "F", "P"], "O_CLERK": clerks})
+
+    values = _probed_lookup_values(_orders(), _ORDER_TYPES, connector, '"S"."ORDERS"')
+
+    # 'P' never appeared in the first rows; the probe is what finds it.
+    assert values == {"O_STATUS": ["O", "F", "P"], "O_CLERK": clerks}
+    probe = connector.execute.call_args_list[0].args[0]
+    assert probe == (
+        'SELECT DISTINCT "O_STATUS" FROM "S"."ORDERS" '
+        f'WHERE "O_STATUS" IS NOT NULL LIMIT {_LOOKUP_VALUE_CAP + 1}'
+    )
+
+
+def test_column_over_the_value_cap_stores_nothing_rather_than_a_part() -> None:
+    clerks = [f"Clerk#{i:09d}" for i in range(_LOOKUP_VALUE_CAP + 1)]
+    connector = _warehouse(_orders(), {"O_STATUS": ["O", "F"], "O_CLERK": clerks})
+
+    values = _probed_lookup_values(_orders(), _ORDER_TYPES, connector, '"S"."ORDERS"')
+
+    assert values == {"O_STATUS": ["O", "F"]}
+
+
+def test_only_columns_that_could_store_something_are_probed() -> None:
+    connector = _warehouse(_orders(), {"O_STATUS": ["O", "F"], "O_CLERK": ["c"]})
+
+    _probed_lookup_values(_orders(), _ORDER_TYPES, connector, '"S"."ORDERS"')
+
+    # Not the number, and not the column whose every sampled value is prose.
+    assert _probes(connector) == ["O_STATUS", "O_CLERK"]
+
+
+def test_probed_values_are_filtered_like_sampled_ones() -> None:
+    connector = _warehouse(
+        _orders(),
+        {"O_STATUS": ["O", "", "  ", "y" * (_MAX_INDEXED_VALUE_LEN + 1), "F", "O"]},
+    )
+    types: dict[str, str | None] = {"O_STATUS": "VARCHAR(1)"}
+
+    values = _probed_lookup_values(_orders(), types, connector, '"S"."ORDERS"')
+
+    assert values == {"O_STATUS": ["O", "F"]}
+
+
+def test_probing_stops_once_the_warehouse_stops_answering() -> None:
+    connector = _connector(_orders())
+    connector.database_name = "lookup-values-stalled"
+    connector.execute.side_effect = TimeoutError("statement timed out")
+    breaker = visit_enter._sampling_breaker
+
+    try:
+        values = _probed_lookup_values(
+            _orders(), _ORDER_TYPES, connector, '"S"."ORDERS"'
+        )
+        probes_before_it_opened = connector.execute.call_count
+        assert breaker.is_open(connector) is False
+
+        for _ in range(visit_enter._MAX_CONSECUTIVE_SAMPLE_FAILURES):
+            breaker.record_failure(connector, TimeoutError("statement timed out"))
+        again = _probed_lookup_values(
+            _orders(), _ORDER_TYPES, connector, '"S"."ORDERS"'
+        )
+    finally:
+        breaker.reset("lookup-values-stalled")
+
+    assert values == {} and again == {}
+    # Both text columns were tried while the warehouse might still answer,
+    # and neither once it was known not to.
+    assert probes_before_it_opened == 2
+    assert connector.execute.call_count == probes_before_it_opened
+
+
 @patch("auto_ontology.semantic.visit_enter.store_column_date_formats")
 @patch("auto_ontology.semantic.visit_enter.store_column_uniqueness")
 @patch("auto_ontology.semantic.visit_enter.store_column_sample_values")
-def test_profiling_clears_the_values_of_a_table_that_outgrew_the_cap(
+def test_profiling_stores_the_probed_values_of_a_large_table(
     _samples: MagicMock,
     _unique: MagicMock,
     _dates: MagicMock,
     stored_lookup_values: MagicMock,
 ) -> None:
-    table = {"id": "t-big", "name": "BIG", "schema_name": "S"}
-    columns = [{"name": n, "data_type": t} for n, t in _NATION_TYPES.items()]
+    table = {"id": "t-orders", "name": "ORDERS", "schema_name": "S"}
+    columns = [{"name": n, "data_type": t} for n, t in _ORDER_TYPES.items()]
+    clerks = [f"Clerk#{i:09d}" for i in range(_LOOKUP_VALUE_CAP + 1)]
+    connector = _warehouse(_orders(), {"O_STATUS": ["O", "F", "P"], "O_CLERK": clerks})
 
-    calculate_columns_profiling(
-        table, columns, _connector(_nation(rows=_PROFILING_SAMPLE_LIMIT))
+    calculate_columns_profiling(table, columns, connector)
+
+    stored_lookup_values.assert_called_once_with(
+        "t-orders", {"O_STATUS": ["O", "F", "P"]}
     )
 
-    stored_lookup_values.assert_called_once_with("t-big", {})
+
+@patch("auto_ontology.semantic.visit_enter.store_column_date_formats")
+@patch("auto_ontology.semantic.visit_enter.store_column_uniqueness")
+@patch("auto_ontology.semantic.visit_enter.store_column_sample_values")
+def test_profiling_with_distinct_scanning_off_clears_a_large_table(
+    _samples: MagicMock,
+    _unique: MagicMock,
+    _dates: MagicMock,
+    stored_lookup_values: MagicMock,
+) -> None:
+    table = {"id": "t-orders", "name": "ORDERS", "schema_name": "S"}
+    columns = [{"name": n, "data_type": t} for n, t in _ORDER_TYPES.items()]
+    connector = _warehouse(_orders(), {})
+
+    calculate_columns_profiling(table, columns, connector, probe_distinct_values=False)
+
+    # A table that outgrew a full read keeps nothing from when it was small.
+    stored_lookup_values.assert_called_once_with("t-orders", {})
+    assert _probes(connector) == []
+
+
+def test_refresh_reads_one_table_and_stores_only_its_lookup_values(
+    stored_lookup_values: MagicMock,
+) -> None:
+    stored_lookup_values.return_value = 3
+    table = {"id": "t-orders", "name": "ORDERS", "schema_name": "S"}
+    columns = [{"name": n, "data_type": t} for n, t in _ORDER_TYPES.items()]
+    connector = _warehouse(_orders(), {"O_STATUS": ["O", "F", "P"], "O_CLERK": []})
+
+    assert refresh_lookup_values(table, columns, connector) == 3
+
+    stored_lookup_values.assert_called_once_with(
+        "t-orders", {"O_STATUS": ["O", "F", "P"]}
+    )
+
+
+def test_refresh_leaves_an_unreadable_table_alone(
+    stored_lookup_values: MagicMock,
+) -> None:
+    connector = _connector(_orders())
+    connector.execute.side_effect = RuntimeError("warehouse suspended")
+    table = {"id": "t-orders", "name": "ORDERS", "schema_name": "S"}
+
+    assert refresh_lookup_values(table, [], connector) is None
+
+    stored_lookup_values.assert_not_called()
 
 
 def test_profiling_clears_the_values_of_an_emptied_table(

@@ -15,7 +15,7 @@ from collections import Counter, defaultdict
 from contextlib import AbstractContextManager, contextmanager
 from datetime import date, datetime, time as dt_time
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence
 
 import pandas as pd
 
@@ -77,6 +77,12 @@ _TEXT_SAMPLE_TYPES = ("char", "text", "string", "clob", "enum")
 # country, a status or a product line; text past this length is prose, which no
 # question quotes whole.
 _MAX_INDEXED_VALUE_LEN = 100
+# A column of a table too large to read in full is indexed for lookup when it
+# holds at most this many distinct values. Under it sit the columns a question
+# filters on by name (airports, categories, series of a small source); over it
+# are identifiers and free text, and a list that long is searched in the
+# warehouse, not copied out of it.
+_LOOKUP_VALUE_CAP = 5000
 # JSONB nested-key names that mark a sibling value as unit-qualified (e.g.
 # {"value": 45000, "unit": "annual"}). When a container has one of these,
 # every other key in that container is annotated with the unit key's path so
@@ -364,6 +370,22 @@ def _keep_persisted_sample(value: Any) -> bool:
     return len(_sample_key(value)) <= _MAX_SAMPLE_VALUE_LEN
 
 
+def _indexable(values: Iterable[Any]) -> list[str]:
+    """The distinct values worth indexing, in first-seen order.
+
+    Text only, non-blank, and short enough to be a name rather than prose.
+    """
+    return list(
+        dict.fromkeys(
+            value
+            for value in values
+            if isinstance(value, str)
+            and value.strip()
+            and len(value) <= _MAX_INDEXED_VALUE_LEN
+        )
+    )
+
+
 def _lookup_values(
     df: pd.DataFrame, type_by_column: dict[str, str | None]
 ) -> dict[str, list[str]]:
@@ -375,9 +397,10 @@ def _lookup_values(
     it costs no query beyond the one profiling already ran.
 
     Returns ``{}`` for a table that filled the cap, where the values seen are
-    only the ones the first rows happened to hold. Unique columns are kept, as
-    they are not for sample values: in a reference table the name column *is*
-    unique, and it is the one questions name.
+    only the ones the first rows happened to hold — see
+    :func:`_probed_lookup_values`. Unique columns are kept, as they are not for
+    sample values: in a reference table the name column *is* unique, and it is
+    the one questions name.
     """
     if len(df) >= _PROFILING_SAMPLE_LIMIT:
         return {}
@@ -386,16 +409,70 @@ def _lookup_values(
         name = str(column)
         if not _is_text_sample_type(type_by_column.get(name)):
             continue
-        distinct = dict.fromkeys(
-            value
-            for value in df[column].dropna().tolist()
-            if isinstance(value, str)
-            and value.strip()
-            and len(value) <= _MAX_INDEXED_VALUE_LEN
-        )
+        distinct = _indexable(df[column].dropna().tolist())
         if distinct:
-            values[name] = list(distinct)
+            values[name] = distinct
     return values
+
+
+def _probed_lookup_values(
+    df: pd.DataFrame,
+    type_by_column: dict[str, str | None],
+    connector: "SQLDatabase",
+    qualified: str,
+) -> dict[str, list[str]]:
+    """Every distinct value of each text column that has few enough of them.
+
+    For a table too large to read in full: one ``SELECT DISTINCT ... LIMIT``
+    per text column, kept when it comes back within
+    :data:`_LOOKUP_VALUE_CAP`. A column over the cap stores nothing rather
+    than the part that fit, because a partial list reads as a complete one —
+    a value missing from it would look like a value the column does not hold.
+
+    *df* is the row sample, used only to skip columns not worth a query: one
+    whose sampled values are all blank, non-text or prose would store nothing
+    whatever the probe returned. Probing stops once the warehouse has stopped
+    answering, leaving the columns already read.
+    """
+    values: dict[str, list[str]] = {}
+    for column in df.columns:
+        name = str(column)
+        if not _is_text_sample_type(type_by_column.get(name)):
+            continue
+        if not _indexable(df[column].dropna().tolist()):
+            continue
+        if _sampling_breaker.is_open(connector):
+            break
+        distinct = _distinct_values_if_low_cardinality(
+            connector, qualified, name, _LOOKUP_VALUE_CAP
+        )
+        if distinct is None:
+            continue
+        indexable = _indexable(distinct)
+        if indexable:
+            values[name] = indexable
+    return values
+
+
+def _collect_lookup_values(
+    df: pd.DataFrame,
+    type_by_column: dict[str, str | None],
+    connector: "SQLDatabase",
+    qualified: str,
+    *,
+    probe_distinct_values: bool,
+) -> dict[str, list[str]]:
+    """A table's lookup values, from the sample alone where that is enough.
+
+    ``probe_distinct_values`` is the "Distinct Value Scanning" setting. With it
+    off a large table stores nothing: its sample is a prefix, and the only way
+    to the full list is the scan the setting exists to prevent.
+    """
+    if len(df) < _PROFILING_SAMPLE_LIMIT:
+        return _lookup_values(df, type_by_column)
+    if not probe_distinct_values:
+        return {}
+    return _probed_lookup_values(df, type_by_column, connector, qualified)
 
 
 def _store_lookup_values(table: dict[str, Any], values: dict[str, list[str]]) -> None:
@@ -415,7 +492,11 @@ def _store_lookup_values(table: dict[str, Any], values: dict[str, list[str]]) ->
 
 
 def refresh_lookup_values(
-    table: dict[str, Any], columns: list[dict[str, Any]], connector: "SQLDatabase"
+    table: dict[str, Any],
+    columns: list[dict[str, Any]],
+    connector: "SQLDatabase",
+    *,
+    probe_distinct_values: bool = True,
 ) -> int | None:
     """Re-read one table and replace its stored lookup values.
 
@@ -424,9 +505,9 @@ def refresh_lookup_values(
     sample and touches nothing else, so sample values, embeddings and terms
     stay as compilation left them.
 
-    Returns how many values were stored — 0 for a table too large to read in
-    full — or ``None`` when the table could not be read, in which case what was
-    stored before is left alone.
+    Returns how many values were stored — 0 for a table with no column worth
+    indexing — or ``None`` when the table could not be read, in which case what
+    was stored before is left alone.
     """
     qualified = connector.qualify(table.get("schema_name"), table["name"])
     try:
@@ -441,7 +522,16 @@ def refresh_lookup_values(
     type_by_column = {
         col.get("name"): col.get("data_type") for col in columns if col.get("name")
     }
-    return store_column_values(table["id"], _lookup_values(df, type_by_column))
+    return store_column_values(
+        table["id"],
+        _collect_lookup_values(
+            df,
+            type_by_column,
+            connector,
+            qualified,
+            probe_distinct_values=probe_distinct_values,
+        ),
+    )
 
 
 def _distinct_values_if_low_cardinality(
@@ -503,7 +593,12 @@ def calculate_columns_profiling(
     distinct values, runs a ``SELECT DISTINCT`` probe to capture rare enum
     values that the row prefix may have missed.
 
-    ``probe_distinct_values`` gates only that second step. The bounded
+    The table's lookup values are stored as well — every distinct value of
+    its text columns, for searching rather than display: from the sample when
+    it holds the whole table, otherwise from one ``SELECT DISTINCT`` per text
+    column (see ``_collect_lookup_values``).
+
+    ``probe_distinct_values`` gates the ``SELECT DISTINCT`` steps. The bounded
     ``SELECT * ... LIMIT 1000`` always runs; the DISTINCT probe is the
     unbounded one (a full-column scan per column on warehouses where
     ``DISTINCT`` + ``LIMIT`` does not early-stop), so it is what the
@@ -564,7 +659,16 @@ def calculate_columns_profiling(
     type_by_column = {
         col.get("name"): col.get("data_type") for col in columns if col.get("name")
     }
-    _store_lookup_values(table, _lookup_values(df, type_by_column))
+    _store_lookup_values(
+        table,
+        _collect_lookup_values(
+            df,
+            type_by_column,
+            connector,
+            qualified,
+            probe_distinct_values=probe_distinct_values,
+        ),
+    )
 
     profiling: dict[str, dict[str, Any]] = {}
     sample_values: dict[str, list] = {}
