@@ -117,4 +117,51 @@ def stored_value_lines(
     return StoredValues("\n".join([_HEADER, *lines]), list(named.values()), keys)
 
 
-__all__ = ["StoredValues", "stored_value_lines"]
+# Tables one ``retrieve`` call adds for the values the question names. A
+# question names few values; more tables than this would be ones whose values
+# match a common word.
+_MAX_TABLES_FOR_VALUES = 2
+
+
+def _reads_as_name(phrase: str) -> bool:
+    """Whether *phrase* reads as a name the question gives, not a word it uses.
+
+    Only such a phrase brings in a table the search did not find. A lower-case
+    single word ("set", "status", "human") is as likely the question's grammar
+    as a value, and every catalog stores some ordinary words; a capitalised
+    word, several words, or a word with digits is how a question writes a name
+    ('Monterey', 'North Bohemia', 'Brand#23').
+    """
+    words = phrase.split()
+    return len(words) > 1 or any(c.isupper() or c.isdigit() for c in phrase)
+
+
+def tables_named_by_value(
+    ctx: ToolContext, query: str, candidates: list[dict[str, Any]]
+) -> list[str]:
+    """Ids of *candidates* that store a value the question names, best first.
+
+    For the tables the search missed: the question's value is often the only
+    sign of the lookup table its filter belongs to ('Monterey' is a
+    ``schools.County``). Only a value the question spells out as whole words
+    counts, and only one that reads as a name (:func:`_reads_as_name`). A
+    table naming more of the question's values comes first. Nothing is
+    searched when there are no candidates, and a failed search adds nothing.
+    """
+    text = _search_text(ctx, query)
+    if not candidates or not text:
+        return []
+    try:
+        anchors = find_indexed_value_anchors(text, candidates)
+    except Exception:
+        logger.warning("database-wide stored value lookup failed", exc_info=True)
+        return []
+    phrases: dict[str, set[str]] = {}
+    for anchor in anchors:
+        if anchor["kind"] == "value" and _reads_as_name(anchor["phrase"]):
+            phrases.setdefault(anchor["table_id"], set()).add(anchor["phrase"].lower())
+    ranked = sorted(phrases, key=lambda tid: -len(phrases[tid]))
+    return ranked[:_MAX_TABLES_FOR_VALUES]
+
+
+__all__ = ["StoredValues", "stored_value_lines", "tables_named_by_value"]

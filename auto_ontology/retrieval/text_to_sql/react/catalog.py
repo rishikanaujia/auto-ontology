@@ -60,6 +60,7 @@ from auto_ontology.dal.attributes import fetch_attr_column_contexts, find_join_p
 from auto_ontology.dal.candidates import expand_info
 from auto_ontology.dal.datasources import (
     fetch_schema_ids_for_database,
+    fetch_table_column_names,
     fetch_tables_by_ids,
 )
 from auto_ontology.dal.search import fetch_global_search, search_tokens
@@ -69,7 +70,10 @@ from auto_ontology.retrieval.data_access.candidates import _get_candidates_infor
 from auto_ontology.retrieval.text_to_sql.react import config
 from auto_ontology.retrieval.text_to_sql.react.context import ToolContext
 from auto_ontology.retrieval.text_to_sql.react.siblings import sibling_lines
-from auto_ontology.retrieval.text_to_sql.react.values import stored_value_lines
+from auto_ontology.retrieval.text_to_sql.react.values import (
+    stored_value_lines,
+    tables_named_by_value,
+)
 from auto_ontology.utils.column_types import is_string_type
 from auto_ontology.utils.retriever import (
     get_data_objects_retriever,
@@ -878,6 +882,39 @@ def _missed_line(missed: list[str], unnamed: int) -> str:
     return ""
 
 
+def _tables_for_values(ctx: ToolContext, query: str, shown: list[dict]) -> list[dict]:
+    """Tables of the episode's database, not in *shown* nor seen, that store a
+    value the question names (see :func:`tables_named_by_value`).
+
+    Empty when stored values or their database-wide lookup are off. The
+    database's table list is read once an episode, as siblings read it.
+    """
+    if not (config.stored_values_enabled() and config.database_wide_values_enabled()):
+        return []
+    if ctx.catalog_tables is None:
+        ctx.catalog_tables = fetch_table_column_names(ctx.database_name)
+    skip = {str(t["id"]) for t in shown} | set(ctx.seen_tables)
+    candidates = [
+        t
+        for t in ctx.catalog_tables
+        if str(t["id"]) not in skip and _in_database(ctx, t)
+    ]
+    ids = tables_named_by_value(ctx, query, candidates)
+    if not ids:
+        return []
+    fetched = {
+        str(t["id"]): _with_own_descriptions(_without_flagged_columns(t))
+        for t in fetch_tables_by_ids(ids)
+    }
+    if ctx.value_anchors_shown:
+        fetched = {tid: _without_sample_values(t) for tid, t in fetched.items()}
+    return [
+        fetched[tid]
+        for tid in ids
+        if tid in fetched and _in_database(ctx, fetched[tid])
+    ]
+
+
 def retrieve(ctx: ToolContext, query: str, kinds: list[str] | None = None) -> str:
     """Search the ontology for *query* and render what was found."""
     query = (query or "").strip()
@@ -906,13 +943,21 @@ def retrieve(ctx: ToolContext, query: str, kinds: list[str] | None = None) -> st
         if tid in fetched and _in_database(ctx, fetched[tid])
     ]
     new_tables = found[: config.max_tables_per_retrieve()]
+    # Tables the search missed that store a value the question names: the
+    # lookup table a filter belongs to often shares no words with the question
+    # but that value. Added past the limit, since the search's own tables are
+    # not to be pushed out for them, and given join routes first.
+    for_values = _tables_for_values(ctx, query, new_tables)
+    new_tables += for_values
     # A table the model was already shown, shortened or named on a join route, is
     # not "also found": it is not in ``seen_tables`` (that holds tables shown in
     # full), but listing it again would tell the model it has not met it.
+    added = {str(t["id"]) for t in for_values}
     past_limit = [
         _qualified(t)
         for t in found[config.max_tables_per_retrieve() :]
         if not ctx.was_shown(t.get("schema_name"), str(t.get("name")))
+        and str(t["id"]) not in added
     ]
     revisited = [
         ctx.seen_tables[tid]
@@ -962,7 +1007,11 @@ def retrieve(ctx: ToolContext, query: str, kinds: list[str] | None = None) -> st
     if values is not None:
         named.append((values.text, set().union(*(own(t) for t in values.tables))))
     named += [(new_blocks[str(t["id"])], own(t)) for t in new_tables]
-    join_routes = _join_lines(ctx, new_tables, table_ids)
+    join_routes = _join_lines(
+        ctx,
+        for_values + [t for t in new_tables if str(t["id"]) not in added],
+        table_ids,
+    )
     named += [(route.line, _hop_tables(route.hops)) for route in join_routes]
     sibling_warnings = (
         sibling_lines(

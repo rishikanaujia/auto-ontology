@@ -133,6 +133,24 @@ def stored_values_enabled() -> bool:
     return value in _TRUTHY or not value
 
 
+def database_wide_values_enabled() -> bool:
+    """Whether ``retrieve`` brings in a table for a stored value the question names.
+
+    On by default, under :func:`stored_values_enabled`: the question is looked
+    up in the stored values of every table of the database, not only the ones
+    the search found, and a table holding a value the question names is added
+    to the result with its join route.
+    ``TEXT_TO_SQL_REACT_STORED_VALUES_DATABASE_WIDE=false`` keeps the lookup to
+    the tables the search found.
+    """
+    value = (
+        os.environ.get("TEXT_TO_SQL_REACT_STORED_VALUES_DATABASE_WIDE", "")
+        .strip()
+        .lower()
+    )
+    return value in _TRUTHY or not value
+
+
 def max_sibling_counts() -> int:
     """Row counts one ``retrieve`` call may run for its SIMILAR lines.
 

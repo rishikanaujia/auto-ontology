@@ -185,6 +185,12 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
     )
     monkeypatch.setattr(tool, "fetch_term_table_pairs", term_tables)
     monkeypatch.setattr(siblings, "fetch_table_column_names", lambda _db: [])
+    # Both read the database's tables; a test that sets the catalog sets it once.
+    monkeypatch.setattr(
+        tool,
+        "fetch_table_column_names",
+        lambda db: siblings.fetch_table_column_names(db),
+    )
     return seen
 
 
@@ -1566,3 +1572,99 @@ def test_a_failed_value_search_leaves_the_tables(
 
     assert "TABLE crm.customers" in text
     assert "STORED VALUES" not in text
+
+
+REGIONS = {
+    "id": "t-regions",
+    "name": "regions",
+    "schema_name": "geo",
+    "database_name": "shop",
+    "columns": [
+        {"id": "c-region-id", "name": "region_id", "data_type": "INT"},
+        {"name": "region_name", "data_type": "TEXT"},
+    ],
+}
+
+
+def _regions_in_catalog(monkeypatch: pytest.MonkeyPatch, *tables: dict) -> None:
+    """A database holding *tables* beside the ones the search finds."""
+    every = {**TABLES, **{t["id"]: t for t in tables}}
+    monkeypatch.setattr(siblings, "fetch_table_column_names", lambda _db: list(tables))
+    monkeypatch.setattr(
+        tool, "fetch_tables_by_ids", lambda ids: [every[i] for i in ids if i in every]
+    )
+
+
+def test_a_table_the_search_missed_is_added_for_a_value_the_question_names(
+    calls: dict,
+    stored_values: dict[str, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _regions_in_catalog(monkeypatch, REGIONS)
+    stored_values["exact"] = [_stored("region_name", "Monterey", REGIONS)]
+    ctx = ToolContext(
+        connectors=[], database_name="shop", question="How many customers in Monterey?"
+    )
+
+    text = tool.retrieve(ctx, "customers")
+
+    assert "- \"Monterey\": geo.regions.region_name = 'Monterey'" in text
+    assert "TABLE geo.regions" in text
+    assert "JOIN geo.regions ↔" in text
+    assert "t-regions" in ctx.seen_tables
+
+
+def test_a_lower_case_word_does_not_bring_in_a_table(
+    calls: dict,
+    stored_values: dict[str, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """'set' or 'status' is stored somewhere in most catalogs."""
+    _regions_in_catalog(monkeypatch, REGIONS)
+    stored_values["exact"] = [_stored("region_name", "churned", REGIONS)]
+    ctx = ToolContext(
+        connectors=[], database_name="shop", question="How many churned customers?"
+    )
+
+    text = tool.retrieve(ctx, "customers")
+
+    assert "geo.regions" not in text
+
+
+def test_a_table_of_another_database_is_not_added(
+    calls: dict,
+    stored_values: dict[str, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    abroad = {**REGIONS, "database_name": "other"}
+    _regions_in_catalog(monkeypatch, abroad)
+    stored_values["exact"] = [_stored("region_name", "Monterey", abroad)]
+    ctx = ToolContext(
+        connectors=[], database_name="shop", question="How many customers in Monterey?"
+    )
+
+    assert "geo.regions" not in tool.retrieve(ctx, "customers")
+
+
+def test_the_database_wide_lookup_can_be_turned_off(
+    calls: dict,
+    stored_values: dict[str, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEXT_TO_SQL_REACT_STORED_VALUES_DATABASE_WIDE", "false")
+    _regions_in_catalog(monkeypatch, REGIONS)
+    stored_values["exact"] = [_stored("region_name", "Monterey", REGIONS)]
+    ctx = ToolContext(
+        connectors=[], database_name="shop", question="How many customers in Monterey?"
+    )
+
+    assert "geo.regions" not in tool.retrieve(ctx, "customers")
+
+
+def test_a_name_reads_as_one_by_its_capitals_words_or_digits() -> None:
+    from auto_ontology.retrieval.text_to_sql.react.values import _reads_as_name
+
+    assert _reads_as_name("Monterey")
+    assert _reads_as_name("north bohemia")
+    assert _reads_as_name("brand#23")
+    assert not _reads_as_name("status")
