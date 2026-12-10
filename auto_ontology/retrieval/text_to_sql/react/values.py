@@ -28,9 +28,11 @@ PII-tagged columns are never searched (see ``auto_ontology.dal.column_values``).
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
+from auto_ontology.dal.column_values import count_column_values
 from auto_ontology.retrieval.text_to_sql.react.context import ToolContext
 from auto_ontology.retrieval.text_to_sql.value_index import find_indexed_value_anchors
 
@@ -85,6 +87,97 @@ def _line(anchor: dict[str, str], tables: dict[str, dict[str, Any]]) -> str:
     return f'- "{phrase}": {column} = {value!r}'
 
 
+# A column's name split into words: 'DOCType' is "doc type", 'County Name'
+# "county name", 'StatusType' "status type".
+_NAME_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+")
+_WORD = re.compile(r"[^\W_]+")
+# Words most column names carry, which say nothing about which column is meant.
+_GENERIC_COLUMN_WORDS = frozenset(
+    "name names code codes type id value values text label desc description".split()
+)
+
+
+def _column_words(column: str) -> set[str]:
+    words = {w.lower() for w in _NAME_WORD.findall(column)}
+    return {w for w in words if len(w) >= 3 and w not in _GENERIC_COLUMN_WORDS}
+
+
+def _question_words(question: str, phrase: str) -> set[str]:
+    """The question's words other than the value's own, plurals as singulars."""
+    own = {w.lower() for w in _WORD.findall(phrase)}
+    words = {w.lower() for w in _WORD.findall(question)} - own
+    return words | {w[:-1] for w in words if w.endswith("s") and len(w) > 3}
+
+
+def _ranked(
+    group: list[dict[str, str]], question: str, counts: dict[tuple[str, str], int]
+) -> list[dict[str, str]]:
+    """The columns sharing one matched value, the likeliest filter first.
+
+    First a column whose name the question uses beside the value ('Orange
+    County' names a County column); then the column of fewer distinct values,
+    the coarser category: a place name that is both a county and a city is
+    more often asked of by the county. Otherwise the order found.
+    """
+    words = _question_words(question, group[0]["phrase"])
+
+    def key(entry: tuple[int, dict[str, str]]) -> tuple[int, float, int]:
+        order, anchor = entry
+        named = bool(_column_words(anchor["col"]) & words)
+        n = counts.get((anchor["table_id"], anchor["col"]))
+        return (0 if named else 1, n if n is not None else float("inf"), order)
+
+    return [anchor for _, anchor in sorted(enumerate(group), key=key)]
+
+
+def _shared_line(group: list[dict[str, str]], tables: dict[str, dict[str, Any]]) -> str:
+    """One line for a value stored in several columns, which are not alike.
+
+    Listed as one choice, likeliest first, so the model reads them as
+    alternatives to pick from by meaning, not as facts that all hold.
+    """
+    columns = "; ".join(
+        f"{_qualified(tables.get(a['table_id'], {})) or a['tbl']}.{a['col']} = "
+        f"{a['stored_value']!r}"
+        for a in group
+    )
+    return (
+        f'- "{group[0]["phrase"]}" is stored in {len(group)} columns, each a '
+        f"different filter, likeliest first: {columns}. Filter on the one the "
+        "question means."
+    )
+
+
+def _with_shared_values(
+    anchors: list[dict[str, str]],
+    question: str,
+    table_ids: list[str],
+    tables: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Lines for *anchors*, one per phrase that names a value in several columns.
+
+    Only equal values are grouped: a resemblance or a containment is already
+    worded as uncertain. The grouped line takes the place of the first of its
+    anchors. Counts are read only when some phrase is shared.
+    """
+    groups: dict[str, list[dict[str, str]]] = {}
+    for anchor in anchors:
+        if anchor["kind"] == "value":
+            groups.setdefault(anchor["phrase"].lower(), []).append(anchor)
+    shared = {phrase for phrase, group in groups.items() if len(group) > 1}
+    counts = count_column_values(table_ids) if shared else {}
+    lines: list[str] = []
+    for anchor in anchors:
+        phrase = anchor["phrase"].lower()
+        if anchor["kind"] != "value" or phrase not in shared:
+            lines.append(_line(anchor, tables))
+        elif groups[phrase][0] is anchor:
+            lines.append(
+                _shared_line(_ranked(groups[phrase], question, counts), tables)
+            )
+    return lines
+
+
 def stored_value_lines(
     ctx: ToolContext, query: str, tables: list[dict[str, Any]]
 ) -> StoredValues | None:
@@ -102,7 +195,7 @@ def stored_value_lines(
     except Exception:
         logger.warning("stored value lookup failed", exc_info=True)
         return None
-    lines: list[str] = []
+    kept: list[dict[str, str]] = []
     named: dict[str, dict[str, Any]] = {}
     keys: set[tuple[str, str, str]] = set()
     for anchor in anchors:
@@ -110,10 +203,11 @@ def stored_value_lines(
         if key in ctx.shown_values or key in keys or anchor["table_id"] not in by_id:
             continue
         keys.add(key)
-        lines.append(_line(anchor, by_id))
+        kept.append(anchor)
         named[anchor["table_id"]] = by_id[anchor["table_id"]]
-    if not lines:
+    if not kept:
         return None
+    lines = _with_shared_values(kept, ctx.question or text, list(by_id), by_id)
     return StoredValues("\n".join([_HEADER, *lines]), list(named.values()), keys)
 
 

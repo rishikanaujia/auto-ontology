@@ -32,6 +32,7 @@
   },
   "column_values": {
     "fetch_tables_with_column_types": "(database_name: 'str') -> 'list[dict[str, Any]]'",
+    "count_column_values": "(table_ids: 'list[str]') -> 'dict[tuple[str, str], int]'",
     "find_column_values_in_text": "(table_ids: 'list[str]', text: 'str') -> 'list[dict[str, Any]]'",
     "find_column_values_resembling_text": "(table_ids: 'list[str]', text: 'str', threshold: 'float') -> 'list[dict[str, Any]]'",
     "find_column_values_with_words": "(table_ids: 'list[str]', words: 'list[str]', prefixes: 'list[str]') -> 'list[dict[str, Any]]'",

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from auto_ontology.retrieval.text_to_sql import value_index
+from auto_ontology.retrieval.text_to_sql.react import values as react_values
 
 
 @pytest.fixture(autouse=True)
@@ -16,9 +17,15 @@ def stored_values(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, A
     Candidate preparation runs the search on every question, so every test
     that prepares candidates would otherwise open a connection. Empty by
     default; a test that wants matches fills ``exact``, ``similar`` or
-    ``words`` with the rows that search would return.
+    ``words`` with the rows that search would return, and ``counts`` with how
+    many values a column holds.
     """
-    rows: dict[str, list[dict[str, Any]]] = {"exact": [], "similar": [], "words": []}
+    rows: dict[str, list[dict[str, Any]]] = {
+        "exact": [],
+        "similar": [],
+        "words": [],
+        "counts": [],
+    }
     monkeypatch.setattr(
         value_index, "find_column_values_in_text", lambda *_: rows["exact"]
     )
@@ -27,5 +34,11 @@ def stored_values(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, A
     )
     monkeypatch.setattr(
         value_index, "find_column_values_with_words", lambda *_: rows["words"]
+    )
+    # ``counts``: ``{"table_id", "column_name", "n"}`` per column.
+    monkeypatch.setattr(
+        react_values,
+        "count_column_values",
+        lambda *_: {(r["table_id"], r["column_name"]): r["n"] for r in rows["counts"]},
     )
     return rows

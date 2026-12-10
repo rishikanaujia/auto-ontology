@@ -1668,3 +1668,64 @@ def test_a_name_reads_as_one_by_its_capitals_words_or_digits() -> None:
     assert _reads_as_name("north bohemia")
     assert _reads_as_name("brand#23")
     assert not _reads_as_name("status")
+
+
+def _shared_county(stored_values: dict[str, list[dict[str, Any]]]) -> None:
+    """'Monterey' stored as a city (many values) and as a county (few)."""
+    stored_values["exact"] = [
+        _stored("city", "Monterey", REGIONS),
+        _stored("county", "Monterey", REGIONS),
+    ]
+    stored_values["counts"] = [
+        {"table_id": "t-regions", "column_name": "city", "n": 1100},
+        {"table_id": "t-regions", "column_name": "county", "n": 58},
+    ]
+
+
+def test_a_value_stored_in_several_columns_is_one_choice_coarsest_first(
+    calls: dict,
+    stored_values: dict[str, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _regions_in_catalog(monkeypatch, REGIONS)
+    _shared_county(stored_values)
+    ctx = ToolContext(
+        connectors=[], database_name="shop", question="Customers in Monterey?"
+    )
+
+    text = tool.retrieve(ctx, "customers")
+
+    assert (
+        '- "Monterey" is stored in 2 columns, each a different filter, likeliest '
+        "first: geo.regions.county = 'Monterey'; geo.regions.city = 'Monterey'. "
+        "Filter on the one the question means."
+    ) in text
+    assert {("t-regions", "city", "Monterey"), ("t-regions", "county", "Monterey")} <= (
+        ctx.shown_values
+    )
+
+
+def test_the_column_the_question_names_comes_first(
+    calls: dict,
+    stored_values: dict[str, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _regions_in_catalog(monkeypatch, REGIONS)
+    _shared_county(stored_values)
+    ctx = ToolContext(
+        connectors=[],
+        database_name="shop",
+        question="Customers in the city of Monterey?",
+    )
+
+    text = tool.retrieve(ctx, "customers")
+
+    assert "likeliest first: geo.regions.city = 'Monterey'; geo.regions.county" in text
+
+
+def test_a_column_name_splits_into_its_words() -> None:
+    from auto_ontology.retrieval.text_to_sql.react.values import _column_words
+
+    assert _column_words("DOCType") == {"doc"}
+    assert _column_words("County Name") == {"county"}
+    assert _column_words("StatusType") == {"status"}

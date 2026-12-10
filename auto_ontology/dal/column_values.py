@@ -208,6 +208,41 @@ def _matches(table_ids: list[str], *conditions: Any) -> Any:
     )
 
 
+def count_column_values(table_ids: list[str]) -> dict[tuple[str, str], int]:
+    """How many distinct values each stored column of *table_ids* holds.
+
+    Keyed by ``(table id, column name)``, as value matches tell columns apart.
+    A column of few values is a category ('County', 58 values) and one of many
+    is closer to a name per row ('City'); ranking columns that share a matched
+    value reads this. Returns ``{}`` if the query fails.
+    """
+    if not table_ids:
+        return {}
+    try:
+        rows = store().query_read(
+            select(
+                s.catalog_table.c.id.label("table_id"),
+                s.catalog_column.c.name.label("column_name"),
+                func.count().label("n"),
+            )
+            .select_from(
+                s.catalog_column_value.join(
+                    s.catalog_column,
+                    s.catalog_column.c.id == s.catalog_column_value.c.column_id,
+                ).join(
+                    s.catalog_table,
+                    s.catalog_table.c.id == s.catalog_column.c.table_id,
+                )
+            )
+            .where(s.catalog_column.c.table_id.in_(table_ids))
+            .group_by(s.catalog_table.c.id, s.catalog_column.c.name)
+        )
+    except Exception:
+        logger.warning("count_column_values: query failed", exc_info=True)
+        return {}
+    return {(str(r["table_id"]), str(r["column_name"])): int(r["n"]) for r in rows}
+
+
 def find_column_values_in_text(table_ids: list[str], text: str) -> list[dict[str, Any]]:
     """Stored values of *table_ids*' columns that occur inside *text*.
 
